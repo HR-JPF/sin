@@ -1,0 +1,331 @@
+{
+  "entities": {
+    "UserPrivateProfile": {
+      "title": "UserPrivateProfile",
+      "description": "Private user account profile containing PII (email, phone), RBAC role, fixed signature approval state, and temporary delegation settings.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orgId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "roleTitle": { "type": "string", "maxLength": 120 },
+        "employeeNumber": { "type": "string", "maxLength": 40 },
+        "departmentId": { "type": "string", "maxLength": 128 },
+        "departmentName": { "type": "string", "maxLength": 120 },
+        "role": { "type": "string", "enum": ["admin", "manager", "supervisor", "employee"] },
+        "accountStatus": { "type": "string", "enum": ["invited", "active", "suspended"] },
+        "inviteToken": { "type": "string", "maxLength": 128 },
+        "signatureDeclarationAcceptedAt": { "type": "string", "maxLength": 40 },
+        "signatureStatus": { "type": "string", "enum": ["unregistered", "pending_approval", "approved"] },
+        "approvedSignatureUrl": { "type": "string", "maxLength": 120000 },
+        "pendingSignatureUrl": { "type": "string", "maxLength": 120000 },
+        "delegationActive": { "type": "boolean" },
+        "delegateUid": { "type": "string", "maxLength": 128 },
+        "delegateName": { "type": "string", "maxLength": 120 },
+        "delegationStart": { "type": "string", "maxLength": 40 },
+        "delegationEnd": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "orgId", "name", "role", "signatureStatus", "createdAt", "updatedAt"]
+    },
+    "DirectoryMember": {
+      "title": "DirectoryMember",
+      "description": "Organization staff directory entry without private email/phone PII, used for selecting signers by department.",
+      "type": "object",
+      "properties": {
+        "memberId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orgId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "roleTitle": { "type": "string", "maxLength": 120 },
+        "employeeNumber": { "type": "string", "maxLength": 40 },
+        "departmentId": { "type": "string", "maxLength": 128 },
+        "departmentName": { "type": "string", "maxLength": 120 },
+        "role": { "type": "string", "enum": ["admin", "manager", "supervisor", "employee"] },
+        "accountStatus": { "type": "string", "enum": ["invited", "active", "suspended"] },
+        "signatureStatus": { "type": "string", "enum": ["unregistered", "pending_approval", "approved"] },
+        "approvedSignatureUrl": { "type": "string", "maxLength": 120000 },
+        "delegationActive": { "type": "boolean" },
+        "delegateMemberId": { "type": "string", "maxLength": 128 },
+        "delegateName": { "type": "string", "maxLength": 120 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["memberId", "orgId", "name", "departmentId", "departmentName", "role", "signatureStatus", "updatedAt"]
+    },
+    "MemberInvitation": {
+      "title": "MemberInvitation",
+      "description": "Single-use member onboarding invitation lookup by secret token. Stores SHA-256 verification hash and zero PII.",
+      "type": "object",
+      "properties": {
+        "token": { "type": "string", "minLength": 8, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orgId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "memberId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "memberName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "roleTitle": { "type": "string", "maxLength": 120 },
+        "departmentId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "departmentName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "role": { "type": "string", "enum": ["admin", "manager", "supervisor", "employee"] },
+        "verificationMode": { "type": "string", "enum": ["random_code", "phone_last4"] },
+        "verificationHash": { "type": "string", "minLength": 64, "maxLength": 64 },
+        "status": { "type": "string", "enum": ["pending", "accepted", "revoked"] },
+        "expiresAt": { "type": "string", "maxLength": 40 },
+        "usedByUid": { "type": "string", "maxLength": 128 },
+        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["token", "orgId", "memberId", "memberName", "departmentId", "departmentName", "role", "verificationMode", "verificationHash", "status", "expiresAt", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "MemberAdminInviteMeta": {
+      "title": "MemberAdminInviteMeta",
+      "description": "Admin-only private metadata for invited members storing phone number, corporate email, active invite token, and visible 4-character verification code.",
+      "type": "object",
+      "properties": {
+        "memberId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orgId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "email": { "type": "string", "maxLength": 160 },
+        "inviteToken": { "type": "string", "maxLength": 128 },
+        "verificationMode": { "type": "string", "enum": ["random_code", "phone_last4"] },
+        "plainVerificationCode": { "type": "string", "maxLength": 16 },
+        "expiresAt": { "type": "string", "maxLength": 40 },
+        "status": { "type": "string", "enum": ["pending", "accepted", "revoked"] },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["memberId", "orgId", "inviteToken", "verificationMode", "plainVerificationCode", "expiresAt", "status", "updatedAt"]
+    },
+    "Department": {
+      "title": "Department",
+      "description": "Corporate department used to organize staff, stamps, and ready-made approval workflows.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orgId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "code": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "managerName": { "type": "string", "maxLength": 120 },
+        "description": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "orgId", "name", "code", "createdAt", "updatedAt"]
+    },
+    "OfficialStamp": {
+      "title": "OfficialStamp",
+      "description": "Official corporate or departmental stamp restricted to authorized roles or departments.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orgId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "departmentId": { "type": "string", "maxLength": 128 },
+        "departmentName": { "type": "string", "maxLength": 120 },
+        "imageUrl": { "type": "string", "minLength": 1, "maxLength": 150000 },
+        "allowedRoles": { "type": "array" },
+        "allowedMemberIds": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "orgId", "name", "imageUrl", "allowedRoles", "createdAt", "updatedAt"]
+    },
+    "SignatureChangeRequest": {
+      "title": "SignatureChangeRequest",
+      "description": "Employee submission to register an initial fixed signature or change an existing locked signature, requiring System Admin approval.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orgId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "userName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "departmentName": { "type": "string", "maxLength": 120 },
+        "requestType": { "type": "string", "enum": ["initial", "change"] },
+        "proposedSignatureUrl": { "type": "string", "minLength": 1, "maxLength": 120000 },
+        "reason": { "type": "string", "maxLength": 500 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "adminNote": { "type": "string", "maxLength": 500 },
+        "reviewedBy": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "orgId", "userId", "userName", "requestType", "proposedSignatureUrl", "status", "createdAt", "updatedAt"]
+    },
+    "ApprovalWorkflow": {
+      "title": "ApprovalWorkflow",
+      "description": "Reusable departmental signing sequence template applied in one click.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orgId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "departmentId": { "type": "string", "maxLength": 128 },
+        "departmentName": { "type": "string", "maxLength": 120 },
+        "description": { "type": "string", "maxLength": 300 },
+        "enforceSequence": { "type": "boolean" },
+        "steps": { "type": "array" },
+        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "orgId", "name", "enforceSequence", "steps", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "Envelope": {
+      "title": "Envelope",
+      "description": "Corporate signing envelope with sequential signers, field coordinates, notes, audit timeline, SLA due date, and return/reject state.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orgId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "referenceNumber": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "verificationCode": { "type": "string", "minLength": 4, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "sourceType": { "type": "string", "enum": ["pdf", "image", "template", "docx"] },
+        "fileName": { "type": "string", "maxLength": 200 },
+        "templateId": { "type": "string", "maxLength": 128 },
+        "templateVariables": { "type": "object" },
+        "status": { "type": "string", "enum": ["draft", "in_progress", "returned", "rejected", "completed"] },
+        "enforceSequence": { "type": "boolean" },
+        "slaHours": { "type": "number" },
+        "dueAt": { "type": "string", "maxLength": 40 },
+        "returnReason": { "type": "string", "maxLength": 600 },
+        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdBy": { "type": "string", "maxLength": 120 },
+        "signers": { "type": "array" },
+        "fields": { "type": "array" },
+        "notes": { "type": "array" },
+        "events": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "orgId", "referenceNumber", "verificationCode", "title", "sourceType", "status", "enforceSequence", "createdByUid", "signers", "fields", "notes", "events", "createdAt", "updatedAt"]
+    },
+    "EnvelopePage": {
+      "title": "EnvelopePage",
+      "description": "Subcollection storing each document page (image or Word template snapshot) separately to stay well within Firestore's 1MB document limit.",
+      "type": "object",
+      "properties": {
+        "pageNumber": { "type": "number" },
+        "width": { "type": "number" },
+        "height": { "type": "number" },
+        "imageUrl": { "type": "string", "maxLength": 750000 },
+        "templateSnapshot": { "type": "object" }
+      },
+      "required": ["pageNumber", "width", "height"]
+    },
+    "VerificationRecord": {
+      "title": "VerificationRecord",
+      "description": "Publicly readable QR verification summary containing zero PII, showing document authenticity and signer timestamps.",
+      "type": "object",
+      "properties": {
+        "verificationCode": { "type": "string", "minLength": 4, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "referenceNumber": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "status": { "type": "string", "enum": ["draft", "in_progress", "returned", "rejected", "completed"] },
+        "organizationName": { "type": "string", "maxLength": 160 },
+        "signersSummary": { "type": "array" },
+        "completedAt": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["verificationCode", "referenceNumber", "title", "status", "organizationName", "signersSummary", "updatedAt"]
+    },
+    "WordTemplate": {
+      "title": "WordTemplate",
+      "description": "Reusable corporate Word document template with dynamic {{variable}} placeholders.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orgId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "category": { "type": "string", "maxLength": 120 },
+        "description": { "type": "string", "maxLength": 400 },
+        "refCode": { "type": "string", "maxLength": 64 },
+        "companyName": { "type": "string", "maxLength": 160 },
+        "sourceType": { "type": "string", "enum": ["builtin", "custom", "docx"] },
+        "layoutType": { "type": "string", "enum": ["editorial", "tabular"] },
+        "defaultWorkflowId": { "type": "string", "maxLength": 128 },
+        "tabularConfig": { "type": "object" },
+        "variables": { "type": "array" },
+        "sections": { "type": "array" },
+        "footerNote": { "type": "string", "maxLength": 300 },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "orgId", "title", "category", "refCode", "sourceType", "variables", "sections", "updatedAt"]
+    },
+    "WhatsAppLog": {
+      "title": "WhatsAppLog",
+      "description": "Audit log of WhatsApp Web and Cloud API notifications sent by staff.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orgId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "envelopeId": { "type": "string", "maxLength": 128 },
+        "envelopeTitle": { "type": "string", "maxLength": 240 },
+        "recipientName": { "type": "string", "maxLength": 120 },
+        "channel": { "type": "string", "enum": ["whatsapp_web", "whatsapp_api", "webhook"] },
+        "status": { "type": "string", "enum": ["sent", "opened_web", "preview_ready", "failed"] },
+        "message": { "type": "string", "maxLength": 2000 },
+        "waWebUrl": { "type": "string", "maxLength": 2500 },
+        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "timestamp": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "orgId", "envelopeId", "envelopeTitle", "recipientName", "channel", "status", "createdByUid", "timestamp"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserPrivateProfile" },
+      "description": "Private user profiles isolated to owner and system admins."
+    },
+    "/directory/{memberId}": {
+      "schema": { "$ref": "#/entities/DirectoryMember" },
+      "description": "Organization employee directory for selecting signers by department."
+    },
+    "/departments/{deptId}": {
+      "schema": { "$ref": "#/entities/Department" },
+      "description": "Corporate departments managed by system admins."
+    },
+    "/stamps/{stampId}": {
+      "schema": { "$ref": "#/entities/OfficialStamp" },
+      "description": "Official stamps with department/role authorization."
+    },
+    "/signatureRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/SignatureChangeRequest" },
+      "description": "Signature registration and locked-signature change requests awaiting admin approval."
+    },
+    "/approvalWorkflows/{workflowId}": {
+      "schema": { "$ref": "#/entities/ApprovalWorkflow" },
+      "description": "Reusable departmental sequential signing routes."
+    },
+    "/envelopes/{envelopeId}": {
+      "schema": { "$ref": "#/entities/Envelope" },
+      "description": "Signing envelopes with sequential signers, fields, notes, events, and SLA."
+    },
+    "/envelopes/{envelopeId}/pages/{pageId}": {
+      "schema": { "$ref": "#/entities/EnvelopePage" },
+      "description": "Document pages subcollection governed by parent envelope access."
+    },
+    "/verifications/{verificationCode}": {
+      "schema": { "$ref": "#/entities/VerificationRecord" },
+      "description": "Public QR verification records with zero PII."
+    },
+    "/templates/{templateId}": {
+      "schema": { "$ref": "#/entities/WordTemplate" },
+      "description": "Reusable Word document templates."
+    },
+    "/whatsappLogs/{logId}": {
+      "schema": { "$ref": "#/entities/WhatsAppLog" },
+      "description": "WhatsApp dispatch audit log."
+    },
+    "/invitations/{token}": {
+      "schema": { "$ref": "#/entities/MemberInvitation" },
+      "description": "Single-use hashed member onboarding invitations readable only by exact secret token."
+    },
+    "/memberInvitesAdmin/{memberId}": {
+      "schema": { "$ref": "#/entities/MemberAdminInviteMeta" },
+      "description": "Admin-only private invite metadata (phone, email, plaintext 4-char activation code)."
+    }
+  }
+}

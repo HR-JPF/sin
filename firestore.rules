@@ -1,0 +1,756 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Pillar 4.1: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ==================== GLOBAL HELPERS ====================
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'noor1saleh1@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isVerifiedUser() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isOrgResource(data) {
+      return data.orgId is string && data.orgId == 'afaq-corp';
+    }
+
+    function isValidRole(role) {
+      return role in ['admin', 'manager', 'supervisor', 'employee'];
+    }
+
+    function isValidAccountStatus(status) {
+      return status in ['invited', 'active', 'suspended'];
+    }
+
+    // ==================== ENTITY VALIDATION BLUEPRINTS ====================
+    function isValidUserProfile(data) {
+      return data.keys().hasAll([
+          'uid', 'orgId', 'name', 'role', 'signatureStatus', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'orgId', 'name', 'email', 'phone', 'roleTitle', 'employeeNumber',
+          'departmentId', 'departmentName', 'role', 'accountStatus',
+          'inviteToken', 'signatureDeclarationAcceptedAt', 'signatureStatus',
+          'approvedSignatureUrl', 'pendingSignatureUrl',
+          'delegationActive', 'delegateUid', 'delegateName',
+          'delegationStart', 'delegationEnd', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.uid) &&
+        isOrgResource(data) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        (!('email' in data) || (data.email is string && data.email.size() <= 160)) &&
+        (!('phone' in data) || (data.phone is string && data.phone.size() <= 32)) &&
+        (!('roleTitle' in data) || (data.roleTitle is string && data.roleTitle.size() <= 120)) &&
+        (!('employeeNumber' in data) || (data.employeeNumber is string && data.employeeNumber.size() <= 40)) &&
+        (!('departmentId' in data) || (data.departmentId is string && data.departmentId.size() <= 128)) &&
+        (!('departmentName' in data) || (data.departmentName is string && data.departmentName.size() <= 120)) &&
+        isValidRole(data.role) &&
+        (!('accountStatus' in data) || isValidAccountStatus(data.accountStatus)) &&
+        (!('inviteToken' in data) || (data.inviteToken is string && data.inviteToken.size() <= 128)) &&
+        (!('signatureDeclarationAcceptedAt' in data) || (data.signatureDeclarationAcceptedAt is string && data.signatureDeclarationAcceptedAt.size() <= 40)) &&
+        data.signatureStatus in ['unregistered', 'pending_approval', 'approved'] &&
+        (!('approvedSignatureUrl' in data) || (data.approvedSignatureUrl is string && data.approvedSignatureUrl.size() <= 120000)) &&
+        (!('pendingSignatureUrl' in data) || (data.pendingSignatureUrl is string && data.pendingSignatureUrl.size() <= 120000)) &&
+        (!('delegationActive' in data) || data.delegationActive is bool) &&
+        (!('delegateUid' in data) || (data.delegateUid is string && data.delegateUid.size() <= 128)) &&
+        (!('delegateName' in data) || (data.delegateName is string && data.delegateName.size() <= 120)) &&
+        (!('delegationStart' in data) || (data.delegationStart is string && data.delegationStart.size() <= 40)) &&
+        (!('delegationEnd' in data) || (data.delegationEnd is string && data.delegationEnd.size() <= 40)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDirectoryMember(data) {
+      return data.keys().hasAll([
+          'memberId', 'orgId', 'name', 'departmentId', 'departmentName', 'role', 'signatureStatus', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'memberId', 'orgId', 'uid', 'name', 'roleTitle', 'employeeNumber',
+          'departmentId', 'departmentName', 'role', 'accountStatus', 'signatureStatus',
+          'approvedSignatureUrl', 'delegationActive', 'delegateMemberId',
+          'delegateName', 'delegationStart', 'delegationEnd', 'updatedAt'
+        ]) &&
+        isValidId(data.memberId) &&
+        isOrgResource(data) &&
+        (!('uid' in data) || (data.uid is string && data.uid.size() <= 128)) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        (!('roleTitle' in data) || (data.roleTitle is string && data.roleTitle.size() <= 120)) &&
+        (!('employeeNumber' in data) || (data.employeeNumber is string && data.employeeNumber.size() <= 40)) &&
+        data.departmentId is string && data.departmentId.size() <= 128 &&
+        data.departmentName is string && data.departmentName.size() <= 120 &&
+        isValidRole(data.role) &&
+        (!('accountStatus' in data) || isValidAccountStatus(data.accountStatus)) &&
+        data.signatureStatus in ['unregistered', 'pending_approval', 'approved'] &&
+        (!('approvedSignatureUrl' in data) || (data.approvedSignatureUrl is string && data.approvedSignatureUrl.size() <= 120000)) &&
+        (!('delegationActive' in data) || data.delegationActive is bool) &&
+        (!('delegateMemberId' in data) || (data.delegateMemberId is string && data.delegateMemberId.size() <= 128)) &&
+        (!('delegateName' in data) || (data.delegateName is string && data.delegateName.size() <= 120)) &&
+        (!('delegationStart' in data) || (data.delegationStart is string && data.delegationStart.size() <= 40)) &&
+        (!('delegationEnd' in data) || (data.delegationEnd is string && data.delegationEnd.size() <= 40)) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidInvitation(data) {
+      return data.keys().hasAll([
+          'token', 'orgId', 'memberId', 'memberName', 'departmentId', 'departmentName',
+          'role', 'verificationMode', 'verificationHash', 'status', 'expiresAt',
+          'createdByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'token', 'orgId', 'memberId', 'memberName', 'roleTitle', 'departmentId',
+          'departmentName', 'role', 'verificationMode', 'verificationHash',
+          'status', 'expiresAt', 'usedByUid', 'createdByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.token) && data.token.size() >= 8 &&
+        isOrgResource(data) &&
+        isValidId(data.memberId) &&
+        data.memberName is string && data.memberName.size() >= 1 && data.memberName.size() <= 120 &&
+        (!('roleTitle' in data) || (data.roleTitle is string && data.roleTitle.size() <= 120)) &&
+        data.departmentId is string && data.departmentId.size() >= 1 && data.departmentId.size() <= 128 &&
+        data.departmentName is string && data.departmentName.size() >= 1 && data.departmentName.size() <= 120 &&
+        isValidRole(data.role) &&
+        data.verificationMode in ['random_code', 'phone_last4'] &&
+        data.verificationHash is string && data.verificationHash.size() == 64 &&
+        data.status in ['pending', 'accepted', 'revoked'] &&
+        data.expiresAt is string && data.expiresAt.size() >= 10 && data.expiresAt.size() <= 40 &&
+        (!('usedByUid' in data) || (data.usedByUid is string && data.usedByUid.size() <= 128)) &&
+        isValidId(data.createdByUid) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidMemberAdminInviteMeta(data) {
+      return data.keys().hasAll([
+          'memberId', 'orgId', 'inviteToken', 'verificationMode',
+          'plainVerificationCode', 'expiresAt', 'status', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'memberId', 'orgId', 'phone', 'email', 'inviteToken',
+          'verificationMode', 'plainVerificationCode', 'expiresAt', 'status', 'updatedAt'
+        ]) &&
+        isValidId(data.memberId) &&
+        isOrgResource(data) &&
+        (!('phone' in data) || (data.phone is string && data.phone.size() <= 32)) &&
+        (!('email' in data) || (data.email is string && data.email.size() <= 160)) &&
+        isValidId(data.inviteToken) &&
+        data.verificationMode in ['random_code', 'phone_last4'] &&
+        data.plainVerificationCode is string && data.plainVerificationCode.size() >= 4 && data.plainVerificationCode.size() <= 16 &&
+        data.expiresAt is string && data.expiresAt.size() >= 10 && data.expiresAt.size() <= 40 &&
+        data.status in ['pending', 'accepted', 'revoked'] &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDepartment(data) {
+      return data.keys().hasAll(['id', 'orgId', 'name', 'code', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'orgId', 'name', 'code', 'managerName', 'description', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        isOrgResource(data) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.code is string && data.code.size() >= 1 && data.code.size() <= 32 &&
+        (!('managerName' in data) || (data.managerName is string && data.managerName.size() <= 120)) &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 300)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidStamp(data) {
+      return data.keys().hasAll(['id', 'orgId', 'name', 'imageUrl', 'allowedRoles', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'id', 'orgId', 'name', 'departmentId', 'departmentName',
+          'imageUrl', 'allowedRoles', 'allowedMemberIds', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isOrgResource(data) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        (!('departmentId' in data) || (data.departmentId is string && data.departmentId.size() <= 128)) &&
+        (!('departmentName' in data) || (data.departmentName is string && data.departmentName.size() <= 120)) &&
+        data.imageUrl is string && data.imageUrl.size() >= 1 && data.imageUrl.size() <= 150000 &&
+        data.allowedRoles is list && data.allowedRoles.size() <= 5 && data.allowedRoles.hasOnly(['admin', 'manager', 'supervisor', 'employee']) &&
+        (!('allowedMemberIds' in data) || (data.allowedMemberIds is list && data.allowedMemberIds.size() <= 50 && (data.allowedMemberIds.size() == 0 || data.allowedMemberIds[0] is string))) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSignatureRequest(data) {
+      return data.keys().hasAll([
+          'id', 'orgId', 'userId', 'userName', 'requestType', 'proposedSignatureUrl', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'orgId', 'userId', 'userName', 'departmentName',
+          'requestType', 'proposedSignatureUrl', 'reason', 'status',
+          'adminNote', 'reviewedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isOrgResource(data) &&
+        isValidId(data.userId) &&
+        data.userName is string && data.userName.size() >= 1 && data.userName.size() <= 120 &&
+        (!('departmentName' in data) || (data.departmentName is string && data.departmentName.size() <= 120)) &&
+        data.requestType in ['initial', 'change'] &&
+        data.proposedSignatureUrl is string && data.proposedSignatureUrl.size() >= 1 && data.proposedSignatureUrl.size() <= 120000 &&
+        (!('reason' in data) || (data.reason is string && data.reason.size() <= 500)) &&
+        data.status in ['pending', 'approved', 'rejected'] &&
+        (!('adminNote' in data) || (data.adminNote is string && data.adminNote.size() <= 500)) &&
+        (!('reviewedBy' in data) || (data.reviewedBy is string && data.reviewedBy.size() <= 120)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidApprovalWorkflow(data) {
+      return data.keys().hasAll([
+          'id', 'orgId', 'name', 'enforceSequence', 'steps', 'createdByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'orgId', 'name', 'departmentId', 'departmentName',
+          'description', 'enforceSequence', 'steps', 'createdByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isOrgResource(data) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 140 &&
+        (!('departmentId' in data) || (data.departmentId is string && data.departmentId.size() <= 128)) &&
+        (!('departmentName' in data) || (data.departmentName is string && data.departmentName.size() <= 120)) &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 300)) &&
+        data.enforceSequence is bool &&
+        data.steps is list && data.steps.size() >= 1 && data.steps.size() <= 12 && data.steps[0] is map &&
+        isValidId(data.createdByUid) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidEnvelope(data) {
+      return data.keys().hasAll([
+          'id', 'orgId', 'referenceNumber', 'verificationCode', 'title',
+          'sourceType', 'status', 'enforceSequence', 'createdByUid',
+          'signers', 'fields', 'notes', 'events', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'orgId', 'referenceNumber', 'verificationCode', 'title',
+          'sourceType', 'fileName', 'templateId', 'templateVariables',
+          'status', 'enforceSequence', 'slaHours', 'dueAt', 'returnReason',
+          'createdByUid', 'createdBy', 'pageCount', 'signers', 'fields',
+          'notes', 'events', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isOrgResource(data) &&
+        data.referenceNumber is string && data.referenceNumber.size() >= 1 && data.referenceNumber.size() <= 64 &&
+        isValidId(data.verificationCode) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 240 &&
+        data.sourceType in ['pdf', 'image', 'template', 'docx'] &&
+        (!('fileName' in data) || (data.fileName is string && data.fileName.size() <= 200)) &&
+        (!('templateId' in data) || (data.templateId is string && data.templateId.size() <= 128)) &&
+        (!('templateVariables' in data) || data.templateVariables is map) &&
+        data.status in ['draft', 'in_progress', 'returned', 'rejected', 'completed'] &&
+        data.enforceSequence is bool &&
+        (!('slaHours' in data) || (data.slaHours is number && data.slaHours >= 1 && data.slaHours <= 720)) &&
+        (!('dueAt' in data) || (data.dueAt is string && data.dueAt.size() <= 40)) &&
+        (!('returnReason' in data) || (data.returnReason is string && data.returnReason.size() <= 600)) &&
+        isValidId(data.createdByUid) &&
+        (!('createdBy' in data) || (data.createdBy is string && data.createdBy.size() <= 120)) &&
+        (!('pageCount' in data) || (data.pageCount is number && data.pageCount >= 1 && data.pageCount <= 25)) &&
+        data.signers is list && data.signers.size() <= 20 && (data.signers.size() == 0 || data.signers[0] is map) &&
+        data.fields is list && data.fields.size() <= 60 && (data.fields.size() == 0 || data.fields[0] is map) &&
+        data.notes is list && data.notes.size() <= 40 && (data.notes.size() == 0 || data.notes[0] is map) &&
+        data.events is list && data.events.size() <= 80 && (data.events.size() == 0 || data.events[0] is map) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidEnvelopePage(data) {
+      return data.keys().hasAll(['pageNumber', 'width', 'height']) &&
+        data.keys().hasOnly(['pageNumber', 'width', 'height', 'imageUrl', 'templateSnapshot']) &&
+        data.pageNumber is number && data.pageNumber >= 1 && data.pageNumber <= 25 &&
+        data.width is number && data.width >= 100 && data.width <= 3000 &&
+        data.height is number && data.height >= 100 && data.height <= 4000 &&
+        (!('imageUrl' in data) || (data.imageUrl is string && data.imageUrl.size() <= 750000)) &&
+        (!('templateSnapshot' in data) || data.templateSnapshot is map);
+    }
+
+    function isValidVerificationRecord(data) {
+      return data.keys().hasAll([
+          'verificationCode', 'referenceNumber', 'title', 'status', 'organizationName', 'signersSummary', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'verificationCode', 'referenceNumber', 'title', 'status',
+          'organizationName', 'signersSummary', 'completedAt', 'updatedAt'
+        ]) &&
+        isValidId(data.verificationCode) &&
+        data.referenceNumber is string && data.referenceNumber.size() >= 1 && data.referenceNumber.size() <= 64 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 240 &&
+        data.status in ['draft', 'in_progress', 'returned', 'rejected', 'completed'] &&
+        data.organizationName is string && data.organizationName.size() >= 1 && data.organizationName.size() <= 160 &&
+        data.signersSummary is list && data.signersSummary.size() <= 20 && (data.signersSummary.size() == 0 || data.signersSummary[0] is map) &&
+        (!('completedAt' in data) || (data.completedAt is string && data.completedAt.size() <= 40)) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTemplate(data) {
+      return data.keys().hasAll([
+          'id', 'orgId', 'title', 'category', 'refCode', 'sourceType', 'variables', 'sections', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'orgId', 'title', 'category', 'description', 'refCode',
+          'companyName', 'sourceType', 'layoutType', 'defaultWorkflowId', 'tabularConfig',
+          'variables', 'sections', 'footerNote', 'createdByUid', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isOrgResource(data) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        data.category is string && data.category.size() >= 1 && data.category.size() <= 120 &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 400)) &&
+        data.refCode is string && data.refCode.size() >= 1 && data.refCode.size() <= 64 &&
+        (!('companyName' in data) || (data.companyName is string && data.companyName.size() <= 160)) &&
+        data.sourceType in ['builtin', 'custom', 'docx'] &&
+        (!('layoutType' in data) || data.layoutType in ['editorial', 'tabular']) &&
+        (!('defaultWorkflowId' in data) || (data.defaultWorkflowId is string && data.defaultWorkflowId.size() <= 128)) &&
+        (!('tabularConfig' in data) || data.tabularConfig is map) &&
+        data.variables is list && data.variables.size() <= 25 && (data.variables.size() == 0 || data.variables[0] is map) &&
+        data.sections is list && data.sections.size() >= 1 && data.sections.size() <= 30 && data.sections[0] is map &&
+        (!('footerNote' in data) || (data.footerNote is string && data.footerNote.size() <= 300)) &&
+        (!('createdByUid' in data) || isValidId(data.createdByUid)) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWhatsAppLog(data) {
+      return data.keys().hasAll([
+          'id', 'orgId', 'envelopeId', 'envelopeTitle', 'recipientName', 'channel', 'status', 'createdByUid', 'timestamp'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'orgId', 'envelopeId', 'envelopeTitle', 'recipientName',
+          'channel', 'status', 'message', 'waWebUrl', 'createdByUid', 'timestamp'
+        ]) &&
+        isValidId(data.id) &&
+        isOrgResource(data) &&
+        isValidId(data.envelopeId) &&
+        data.envelopeTitle is string && data.envelopeTitle.size() >= 1 && data.envelopeTitle.size() <= 240 &&
+        data.recipientName is string && data.recipientName.size() >= 1 && data.recipientName.size() <= 120 &&
+        data.channel in ['whatsapp_web', 'whatsapp_api', 'webhook'] &&
+        data.status in ['sent', 'opened_web', 'preview_ready', 'failed'] &&
+        (!('message' in data) || (data.message is string && data.message.size() <= 2000)) &&
+        (!('waWebUrl' in data) || (data.waWebUrl is string && data.waWebUrl.size() <= 2500)) &&
+        isValidId(data.createdByUid) &&
+        data.timestamp is timestamp;
+    }
+
+    // Helper: validates atomic invite redemption during user profile creation
+    function isValidAtomicInviteCreate(data) {
+      return 'inviteToken' in data &&
+        isValidId(data.inviteToken) &&
+        exists(/databases/$(database)/documents/invitations/$(data.inviteToken)) &&
+        get(/databases/$(database)/documents/invitations/$(data.inviteToken)).data.status == 'pending' &&
+        getAfter(/databases/$(database)/documents/invitations/$(data.inviteToken)).data.status == 'accepted' &&
+        getAfter(/databases/$(database)/documents/invitations/$(data.inviteToken)).data.usedByUid == request.auth.uid &&
+        data.role == get(/databases/$(database)/documents/invitations/$(data.inviteToken)).data.role &&
+        data.role != 'admin' &&
+        data.departmentId == get(/databases/$(database)/documents/invitations/$(data.inviteToken)).data.departmentId &&
+        data.signatureStatus in ['unregistered', 'pending_approval'] &&
+        !('approvedSignatureUrl' in data);
+    }
+
+    // Helper: validates atomic directory claim when invited user completes onboarding
+    function isClaimingInvitedDirectory(memberId) {
+      let userAfter = getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+      return existing().accountStatus == 'invited' &&
+        'inviteToken' in userAfter &&
+        isValidId(userAfter.inviteToken) &&
+        get(/databases/$(database)/documents/invitations/$(userAfter.inviteToken)).data.memberId == memberId &&
+        get(/databases/$(database)/documents/invitations/$(userAfter.inviteToken)).data.status == 'pending' &&
+        getAfter(/databases/$(database)/documents/invitations/$(userAfter.inviteToken)).data.status == 'accepted' &&
+        getAfter(/databases/$(database)/documents/invitations/$(userAfter.inviteToken)).data.usedByUid == request.auth.uid &&
+        incoming().uid == request.auth.uid &&
+        incoming().role == existing().role &&
+        incoming().accountStatus == 'active' &&
+        incoming().signatureStatus in ['unregistered', 'pending_approval'] &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'uid', 'name', 'employeeNumber', 'accountStatus', 'signatureStatus', 'updatedAt'
+        ]);
+    }
+
+    // ==================== COLLECTION RULES ====================
+
+    // Connection test doc
+    match /test/connection {
+      allow get: if isSignedIn();
+    }
+
+    // Admins registry
+    match /admins/{adminUid} {
+      allow get: if isValidId(adminUid) && (isOwner(adminUid) || isAdmin());
+      allow list: if isAdmin();
+      allow create, update: if isValidId(adminUid) && isAdmin() &&
+        incoming().keys().hasAll(['uid', 'grantedAt']) &&
+        incoming().keys().hasOnly(['uid', 'grantedAt', 'grantedBy']) &&
+        incoming().uid == adminUid &&
+        incoming().grantedAt == request.time;
+      allow delete: if isValidId(adminUid) && isAdmin() && adminUid != request.auth.uid;
+    }
+
+    // Single-use Hashed Member Invitations (Zero PII, single-doc get by secret token only)
+    match /invitations/{token} {
+      allow get: if isValidId(token);
+      allow list: if isAdmin() && isOrgResource(resource.data);
+
+      allow create: if isValidId(token) && isAdmin() &&
+        isValidInvitation(incoming()) &&
+        incoming().token == token &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().status == 'pending' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(token) &&
+        isValidInvitation(incoming()) &&
+        incoming().token == existing().token &&
+        incoming().memberId == existing().memberId &&
+        incoming().createdByUid == existing().createdByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            isSignedIn() &&
+            existing().status == 'pending' &&
+            incoming().status == 'accepted' &&
+            incoming().usedByUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'usedByUid', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isValidId(token) && isAdmin();
+    }
+
+    // Admin-Only Member Invite Metadata (PII: phone, email, plaintext 4-char activation code)
+    match /memberInvitesAdmin/{memberId} {
+      allow get: if isValidId(memberId) && isAdmin();
+      allow list: if isAdmin() && isOrgResource(resource.data);
+      allow create, update: if isValidId(memberId) && isAdmin() &&
+        isValidMemberAdminInviteMeta(incoming()) &&
+        incoming().memberId == memberId &&
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(memberId) && isAdmin();
+    }
+
+    // Private User Profiles (PII isolated to owner or admin)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin() && isOrgResource(resource.data);
+
+      allow create: if isValidId(userId) &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == userId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            isOwner(userId) &&
+            incoming().role == 'employee' &&
+            incoming().signatureStatus == 'unregistered' &&
+            !('approvedSignatureUrl' in incoming())
+          ) || (
+            isOwner(userId) &&
+            isValidAtomicInviteCreate(incoming())
+          )
+        );
+
+      allow update: if isValidId(userId) &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            isOwner(userId) &&
+            incoming().role == existing().role &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'phone', 'roleTitle', 'employeeNumber',
+              'delegationActive', 'delegateUid', 'delegateName',
+              'delegationStart', 'delegationEnd', 'updatedAt'
+            ])
+          ) || (
+            isOwner(userId) &&
+            incoming().role == existing().role &&
+            (
+              (existing().signatureStatus == 'unregistered' && incoming().signatureStatus == 'pending_approval') ||
+              (existing().signatureStatus == 'pending_approval' && incoming().signatureStatus == 'pending_approval') ||
+              (existing().signatureStatus == 'approved' && incoming().signatureStatus == 'approved')
+            ) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'pendingSignatureUrl', 'signatureStatus', 'signatureDeclarationAcceptedAt', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isValidId(userId) && isAdmin() && userId != request.auth.uid;
+    }
+
+    // Shared Organization Staff Directory (Zero private email/phone PII)
+    match /directory/{memberId} {
+      allow get: if isValidId(memberId) && isSignedIn() && isOrgResource(existing());
+      allow list: if isSignedIn() && isOrgResource(resource.data);
+
+      allow create: if isValidId(memberId) &&
+        isValidDirectoryMember(incoming()) &&
+        incoming().memberId == memberId &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            isOwner(memberId) &&
+            incoming().uid == request.auth.uid &&
+            incoming().role == 'employee' &&
+            incoming().signatureStatus == 'unregistered' &&
+            !('approvedSignatureUrl' in incoming())
+          )
+        );
+
+      allow update: if isValidId(memberId) &&
+        isValidDirectoryMember(incoming()) &&
+        incoming().memberId == existing().memberId &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            (isOwner(memberId) || (isSignedIn() && 'uid' in existing() && existing().uid == request.auth.uid)) &&
+            incoming().role == existing().role &&
+            incoming().signatureStatus == existing().signatureStatus &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'roleTitle', 'employeeNumber', 'delegationActive', 'delegateMemberId',
+              'delegateName', 'delegationStart', 'delegationEnd', 'updatedAt'
+            ])
+          ) || (
+            isSignedIn() &&
+            isClaimingInvitedDirectory(memberId)
+          )
+        );
+
+      allow delete: if isValidId(memberId) && isAdmin();
+    }
+
+    // Departments
+    match /departments/{deptId} {
+      allow get: if isValidId(deptId) && isSignedIn() && isOrgResource(existing());
+      allow list: if isSignedIn() && isOrgResource(resource.data);
+      allow create: if isValidId(deptId) && isAdmin() &&
+        isValidDepartment(incoming()) &&
+        incoming().id == deptId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(deptId) && isAdmin() &&
+        isValidDepartment(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(deptId) && isAdmin();
+    }
+
+    // Official Corporate Stamps
+    match /stamps/{stampId} {
+      allow get: if isValidId(stampId) && isSignedIn() && isOrgResource(existing());
+      allow list: if isSignedIn() && isOrgResource(resource.data);
+      allow create: if isValidId(stampId) && isAdmin() &&
+        isValidStamp(incoming()) &&
+        incoming().id == stampId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(stampId) && isAdmin() &&
+        isValidStamp(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(stampId) && isAdmin();
+    }
+
+    // Signature Approval & Change Requests
+    match /signatureRequests/{requestId} {
+      allow get: if isValidId(requestId) && isSignedIn() && (
+        existing().userId == request.auth.uid || isAdmin()
+      );
+      allow list: if isSignedIn() && isOrgResource(resource.data) && (
+        resource.data.userId == request.auth.uid || isAdmin()
+      );
+
+      allow create: if isValidId(requestId) && isSignedIn() &&
+        isValidSignatureRequest(incoming()) &&
+        incoming().id == requestId &&
+        incoming().userId == request.auth.uid &&
+        incoming().status == 'pending' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(requestId) && isAdmin() &&
+        isValidSignatureRequest(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        existing().status == 'pending' &&
+        incoming().status in ['approved', 'rejected'] &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminNote', 'reviewedBy', 'updatedAt']);
+
+      allow delete: if isValidId(requestId) && isAdmin();
+    }
+
+    // Reusable Departmental Approval Workflows
+    match /approvalWorkflows/{workflowId} {
+      allow get: if isValidId(workflowId) && isSignedIn() && isOrgResource(existing());
+      allow list: if isSignedIn() && isOrgResource(resource.data);
+
+      allow create: if isValidId(workflowId) && isSignedIn() &&
+        isValidApprovalWorkflow(incoming()) &&
+        incoming().id == workflowId &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(workflowId) && isSignedIn() &&
+        isValidApprovalWorkflow(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().createdByUid == existing().createdByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            existing().createdByUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'departmentId', 'departmentName', 'description', 'enforceSequence', 'steps', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isValidId(workflowId) && isSignedIn() && (
+        isAdmin() || existing().createdByUid == request.auth.uid
+      );
+    }
+
+    // Envelopes & Document Pages Subcollection
+    match /envelopes/{envelopeId} {
+      allow get: if isValidId(envelopeId) && isSignedIn() && isOrgResource(existing());
+      allow list: if isSignedIn() && isOrgResource(resource.data);
+
+      allow create: if isValidId(envelopeId) && isSignedIn() &&
+        isValidEnvelope(incoming()) &&
+        incoming().id == envelopeId &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(envelopeId) && isSignedIn() &&
+        isValidEnvelope(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().createdByUid == existing().createdByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            // Terminal State Lock: Completed or Rejected envelopes cannot be altered by non-admins
+            existing().status in ['draft', 'in_progress', 'returned'] && (
+              // Action 1: Creator preparing or re-submitting draft/returned envelope
+              (existing().createdByUid == request.auth.uid &&
+                existing().status in ['draft', 'returned'] &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'title', 'sourceType', 'fileName', 'templateId', 'templateVariables',
+                  'status', 'enforceSequence', 'slaHours', 'dueAt', 'returnReason',
+                  'pageCount', 'signers', 'fields', 'notes', 'events', 'updatedAt'
+                ])
+              ) ||
+              // Action 2: Participant signing, filling their template section fields, adding notes, acknowledging, or returning/rejecting
+              (existing().status == 'in_progress' &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'returnReason', 'templateVariables', 'signers', 'fields', 'notes', 'events', 'updatedAt'
+                ])
+              )
+            )
+          )
+        );
+
+      // Draft-Only Deletion Rule
+      allow delete: if isValidId(envelopeId) && isSignedIn() &&
+        existing().status == 'draft' && (
+          existing().createdByUid == request.auth.uid || isAdmin()
+        );
+
+      // Pillar 1: Master Gate subcollection for heavy PDF/Image pages
+      match /pages/{pageId} {
+        allow get: if isValidId(envelopeId) && isValidId(pageId) && isSignedIn() &&
+          isOrgResource(get(/databases/$(database)/documents/envelopes/$(envelopeId)).data);
+        allow list: if isValidId(envelopeId) && isSignedIn() &&
+          isOrgResource(get(/databases/$(database)/documents/envelopes/$(envelopeId)).data);
+        allow create, update: if isValidId(envelopeId) && isValidId(pageId) && isSignedIn() &&
+          isValidEnvelopePage(incoming()) &&
+          (
+            isAdmin() ||
+            get(/databases/$(database)/documents/envelopes/$(envelopeId)).data.createdByUid == request.auth.uid
+          );
+        allow delete: if isValidId(envelopeId) && isValidId(pageId) && isSignedIn() &&
+          (
+            isAdmin() || (
+              get(/databases/$(database)/documents/envelopes/$(envelopeId)).data.createdByUid == request.auth.uid &&
+              get(/databases/$(database)/documents/envelopes/$(envelopeId)).data.status == 'draft'
+            )
+          );
+      }
+    }
+
+    // Public QR Verification Records (Zero PII, single-doc get only, no list scraping)
+    match /verifications/{verificationCode} {
+      allow get: if isValidId(verificationCode);
+      allow list: if false;
+      allow create, update: if isValidId(verificationCode) && isSignedIn() &&
+        isValidVerificationRecord(incoming()) &&
+        incoming().verificationCode == verificationCode &&
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(verificationCode) && isAdmin();
+    }
+
+    // Word Templates
+    match /templates/{templateId} {
+      allow get: if isValidId(templateId) && isSignedIn() && isOrgResource(existing());
+      allow list: if isSignedIn() && isOrgResource(resource.data);
+      allow create: if isValidId(templateId) && isSignedIn() &&
+        isValidTemplate(incoming()) &&
+        incoming().id == templateId &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(templateId) && isSignedIn() &&
+        isValidTemplate(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().updatedAt == request.time &&
+        (isAdmin() || existing().createdByUid == request.auth.uid);
+      allow delete: if isValidId(templateId) && isSignedIn() &&
+        (isAdmin() || existing().createdByUid == request.auth.uid);
+    }
+
+    // WhatsApp Notification Logs
+    match /whatsappLogs/{logId} {
+      allow get: if isValidId(logId) && isSignedIn() && isOrgResource(existing());
+      allow list: if isSignedIn() && isOrgResource(resource.data);
+      allow create: if isValidId(logId) && isSignedIn() &&
+        isValidWhatsAppLog(incoming()) &&
+        incoming().id == logId &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().timestamp == request.time;
+      allow update, delete: if isValidId(logId) && isAdmin();
+    }
+  }
+}

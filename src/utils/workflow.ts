@@ -1,0 +1,1032 @@
+import type {
+  DirectoryMember,
+  Envelope,
+  InviteVerificationMode,
+  MemberInvitation,
+  OfficialStamp,
+  ResizeHandle,
+  SignatureField,
+  Signer,
+  SlaState,
+  TabularFieldPlacement,
+  TemplateVariable,
+  UserProfile,
+  UserRole,
+  VerificationRecord,
+  WordTemplate,
+} from '../types';
+
+export const SIGNER_PALETTE = [
+  '#0F766E', // Deep Executive Teal
+  '#1D4ED8', // Corporate Cobalt
+  '#B45309', // Warm Ochre
+  '#7E22CE', // Royal Plum
+  '#BE123C', // Crimson Seal
+  '#334155', // Slate Ink
+] as const;
+
+export const FIELD_LIMITS = {
+  minWidth: 8,
+  maxWidth: 70,
+  minHeight: 3.5,
+  maxHeight: 35,
+} as const;
+
+export function getSignerColor(index: number): string {
+  return SIGNER_PALETTE[index % SIGNER_PALETTE.length];
+}
+
+/**
+ * Generates a compact, URL-safe QR verification code (valid Firestore doc ID).
+ */
+export function generateVerificationCode(prefix = 'WTHQ'): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let suffix = '';
+  for (let i = 0; i < 8; i++) {
+    suffix += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return `${prefix}-${suffix}`;
+}
+
+/**
+ * Builds a zero-PII public VerificationRecord from an Envelope.
+ */
+export function buildVerificationRecord(
+  envelope: Envelope,
+  organizationName = 'شركة آفاق الأعمال المتقدمة المحدودة'
+): VerificationRecord {
+  const completedEvent = envelope.events.find((e) => e.type === 'completed');
+  return {
+    verificationCode: envelope.verificationCode || generateVerificationCode(),
+    referenceNumber: envelope.referenceNumber,
+    title: envelope.title,
+    status: envelope.status,
+    organizationName,
+    signersSummary: envelope.signers.map((s) => ({
+      order: s.order,
+      name: s.name,
+      roleTitle: s.roleTitle,
+      department: s.department,
+      role: s.role,
+      status: s.status,
+      ...(s.signedAt ? { signedAt: s.signedAt } : {}),
+      ...(s.onBehalfOfName ? { onBehalfOfName: s.onBehalfOfName } : {}),
+      ...(s.signedByDelegateName ? { signedByDelegateName: s.signedByDelegateName } : {}),
+    })),
+    ...(completedEvent ? { completedAt: completedEvent.timestamp } : {}),
+    updatedAt: envelope.updatedAt,
+  };
+}
+
+/**
+ * Re-indexes sequential order (1..N) for actual signers while keeping CC reviewers
+ * cleanly after signers with order = 0.
+ */
+export function normalizeSignerOrders(signers: Signer[]): Signer[] {
+  const actualSigners = signers.filter((s) => s.role === 'signer');
+  const ccReviewers = signers.filter((s) => s.role === 'cc');
+
+  const indexedSigners = actualSigners.map((s, idx) => ({
+    ...s,
+    order: idx + 1,
+  }));
+
+  const indexedCC = ccReviewers.map((s) => ({
+    ...s,
+    order: 0,
+  }));
+
+  return [...indexedSigners, ...indexedCC];
+}
+
+/**
+ * Moves a signer up or down within the signing sequence.
+ */
+export function moveSignerInSequence(
+  signers: Signer[],
+  signerId: string,
+  direction: 'up' | 'down'
+): Signer[] {
+  const actualSigners = signers.filter((s) => s.role === 'signer');
+  const ccReviewers = signers.filter((s) => s.role === 'cc');
+  const currentIndex = actualSigners.findIndex((s) => s.id === signerId);
+  if (currentIndex === -1) return signers;
+
+  const targetIndex = direction === 'up' ? currentIndex - 1 : currentIndex + 1;
+  if (targetIndex < 0 || targetIndex >= actualSigners.length) return signers;
+
+  const copy = [...actualSigners];
+  const [moved] = copy.splice(currentIndex, 1);
+  copy.splice(targetIndex, 0, moved);
+
+  return normalizeSignerOrders([...copy, ...ccReviewers]);
+}
+
+/**
+ * Reorders signers by drag-and-drop indices within the signer list.
+ */
+export function reorderSignersById(
+  signers: Signer[],
+  draggedId: string,
+  targetId: string
+): Signer[] {
+  if (draggedId === targetId) return signers;
+  const actualSigners = signers.filter((s) => s.role === 'signer');
+  const ccReviewers = signers.filter((s) => s.role === 'cc');
+
+  const fromIdx = actualSigners.findIndex((s) => s.id === draggedId);
+  const toIdx = actualSigners.findIndex((s) => s.id === targetId);
+  if (fromIdx === -1 || toIdx === -1) return signers;
+
+  const copy = [...actualSigners];
+  const [moved] = copy.splice(fromIdx, 1);
+  copy.splice(toIdx, 0, moved);
+
+  return normalizeSignerOrders([...copy, ...ccReviewers]);
+}
+
+/**
+ * Computes the next active signer in sequence (lowest order not yet signed).
+ */
+export function getActiveSigner(
+  envelope: Pick<Envelope, 'signers' | 'enforceSequence'>
+): Signer | null {
+  const orderedSigners = envelope.signers
+    .filter((s) => s.role === 'signer')
+    .sort((a, b) => a.order - b.order);
+
+  return orderedSigners.find((s) => s.status !== 'signed') ?? null;
+}
+
+/**
+ * Synchronizes signer statuses (`active` vs `waiting`) based on sequential mode and envelope status.
+ */
+export function syncSignerTurnStatuses(
+  signers: Signer[],
+  enforceSequence: boolean,
+  envelopeStatus: Envelope['status']
+): Signer[] {
+  const normalized = normalizeSignerOrders(signers);
+  if (envelopeStatus === 'draft' || envelopeStatus === 'returned' || envelopeStatus === 'rejected') {
+    return normalized.map((s) => ({
+      ...s,
+      status: s.status === 'signed' ? 'signed' : 'waiting',
+    }));
+  }
+
+  let foundFirstPending = false;
+  return normalized.map((s) => {
+    if (s.role === 'cc') {
+      return {
+        ...s,
+        status: s.status === 'acknowledged' ? 'acknowledged' : 'active',
+      };
+    }
+    if (s.status === 'signed') return s;
+    if (!enforceSequence) {
+      return { ...s, status: 'active' };
+    }
+    if (!foundFirstPending) {
+      foundFirstPending = true;
+      return { ...s, status: 'active' };
+    }
+    return { ...s, status: 'waiting' };
+  });
+}
+
+/**
+ * Enforces sequential turn rules: returns whether the signer is allowed to sign right now.
+ */
+export function canSignerSignNow(
+  envelope: Pick<Envelope, 'signers' | 'enforceSequence' | 'status'>,
+  signerId: string
+): { allowed: boolean; reason?: string; blockingSigner?: Signer } {
+  const signer = envelope.signers.find((s) => s.id === signerId);
+  if (!signer) return { allowed: false, reason: 'الموقّع غير موجود في هذه المعاملة.' };
+  if (signer.role === 'cc') {
+    return { allowed: false, reason: 'هذا الطرف مضاف للاطلاع فقط ولا يتطلب توقيعاً.' };
+  }
+  if (signer.status === 'signed') {
+    return { allowed: false, reason: 'تم إتمام التوقيع لهذا الطرف مسبقاً.' };
+  }
+  if (envelope.status === 'draft') {
+    return { allowed: false, reason: 'يرجى إرسال المعاملة أولاً لبدء دورة التوقيع.' };
+  }
+  if (envelope.status === 'returned') {
+    return { allowed: false, reason: 'المعاملة مُرجَعة للتعديل بانتظار إعادة الإرسال من المنشئ.' };
+  }
+  if (envelope.status === 'rejected') {
+    return { allowed: false, reason: 'تم رفض هذه المعاملة وإغلاقها نهائياً.' };
+  }
+  if (envelope.status === 'completed') {
+    return { allowed: false, reason: 'اكتملت هذه المعاملة مسبقاً.' };
+  }
+  if (!envelope.enforceSequence) {
+    return { allowed: true };
+  }
+
+  const active = getActiveSigner(envelope);
+  if (active && active.id !== signer.id) {
+    return {
+      allowed: false,
+      reason: `بانتظار توقيع الطرف رقم ${active.order} (${active.name}) أولاً وفق التسلسل المحدد.`,
+      blockingSigner: active,
+    };
+  }
+  return { allowed: true };
+}
+
+/**
+ * Filters template variables assigned to a specific stage (creator vs. sequential signer #1..#3).
+ */
+export function getTemplateFieldsForRole(
+  variables: TemplateVariable[] | undefined,
+  role: 'creator' | 'signer',
+  signerOrder?: number
+): TemplateVariable[] {
+  if (!variables || variables.length === 0) return [];
+  if (role === 'creator') {
+    return variables.filter((v) => {
+      const owner = v.filledBy || 'creator';
+      return owner === 'creator' || owner === 'any';
+    });
+  }
+  if (!signerOrder || signerOrder < 1) return [];
+  const targetOwner = `signer_${signerOrder}`;
+  return variables.filter((v) => v.filledBy === targetOwner || v.filledBy === 'any');
+}
+
+/**
+ * Evaluates completion of structured template form fields assigned to a specific signer turn.
+ */
+export function getSignerFormFieldCompletion(
+  variables: TemplateVariable[] | undefined,
+  values: Record<string, string> | undefined,
+  signerOrder: number
+): {
+  assignedFormFields: TemplateVariable[];
+  totalRequiredFormFields: number;
+  completedRequiredFormFields: number;
+  missingRequiredFormFields: TemplateVariable[];
+  allRequiredFormFieldsCompleted: boolean;
+} {
+  const assignedFormFields = getTemplateFieldsForRole(variables, 'signer', signerOrder);
+  const requiredFields = assignedFormFields.filter((v) => Boolean(v.required));
+  const missing = requiredFields.filter((v) => {
+    const val = values?.[v.key];
+    return !val || val.trim().length === 0;
+  });
+
+  return {
+    assignedFormFields,
+    totalRequiredFormFields: requiredFields.length,
+    completedRequiredFormFields: requiredFields.length - missing.length,
+    missingRequiredFormFields: missing,
+    allRequiredFormFieldsCompleted: missing.length === 0,
+  };
+}
+
+/**
+ * Multi-Field Signing Completion Gate (Fixes multi-field bug & enforces signer form fields):
+ * Checks ALL canvas fields assigned to a signer (signature, stamp, date, initials, text)
+ * AND any required structured template form fields assigned to that signer's order.
+ */
+export function getSignerFieldCompletion(
+  envelope: Pick<Envelope, 'fields' | 'templateVariables'>,
+  signerId: string,
+  templateVariablesDef?: TemplateVariable[],
+  signerOrder?: number
+): {
+  totalFields: number;
+  completedFields: number;
+  remainingFields: SignatureField[];
+  missingFormFields: TemplateVariable[];
+  allCompleted: boolean;
+  canFinalizeTurn: boolean;
+} {
+  const assigned = envelope.fields.filter((f) => f.signerId === signerId);
+  const completed = assigned.filter((f) => Boolean(f.value && f.value.trim().length > 0));
+  const remaining = assigned.filter((f) => !f.value || f.value.trim().length === 0);
+
+  const formCheck =
+    templateVariablesDef && signerOrder
+      ? getSignerFormFieldCompletion(templateVariablesDef, envelope.templateVariables, signerOrder)
+      : {
+          totalRequiredFormFields: 0,
+          completedRequiredFormFields: 0,
+          missingRequiredFormFields: [] as TemplateVariable[],
+          allRequiredFormFieldsCompleted: true,
+        };
+
+  const totalCombined = assigned.length + formCheck.totalRequiredFormFields;
+  const completedCombined = completed.length + formCheck.completedRequiredFormFields;
+  const allDone = remaining.length === 0 && formCheck.allRequiredFormFieldsCompleted;
+
+  return {
+    totalFields: totalCombined,
+    completedFields: completedCombined,
+    remainingFields: remaining,
+    missingFormFields: formCheck.missingRequiredFormFields,
+    allCompleted: totalCombined > 0 && allDone,
+    canFinalizeTurn: totalCombined === 0 ? true : allDone,
+  };
+}
+
+/**
+ * Checks whether an employee has an admin-approved fixed signature ready to use.
+ */
+export function canUserSignWithFixedSignature(
+  member: Pick<DirectoryMember, 'signatureStatus' | 'approvedSignatureUrl'> | Pick<UserProfile, 'signatureStatus' | 'approvedSignatureUrl'> | null | undefined
+): { ready: boolean; reason?: string } {
+  if (!member) {
+    return { ready: false, reason: 'لم يتم العثور على ملف الموظف.' };
+  }
+  if (member.signatureStatus === 'approved' && member.approvedSignatureUrl) {
+    return { ready: true };
+  }
+  if (member.signatureStatus === 'pending_approval') {
+    return {
+      ready: false,
+      reason: 'توقيعك الثابت قيد المراجعة لدى مدير النظام ولا يمكن استخدامه قبل الاعتماد.',
+    };
+  }
+  return {
+    ready: false,
+    reason: 'يرجى رفع توقيعك الثابت أولاً من صفحة «ملفي وتوقيعي» وانتظار موافقة مدير النظام.',
+  };
+}
+
+/**
+ * Resolves out-of-office delegation for a signer against the directory and current timestamp.
+ */
+export function resolveEffectiveSigner(
+  signer: Signer,
+  directory: DirectoryMember[],
+  nowIso: string = new Date().toISOString()
+): {
+  originalMember?: DirectoryMember;
+  effectiveMember?: DirectoryMember;
+  isDelegated: boolean;
+  delegationLabel?: string;
+} {
+  if (!signer.memberId) {
+    return { isDelegated: false };
+  }
+  const original = directory.find(
+    (m) => m.memberId === signer.memberId || m.uid === signer.memberId
+  );
+  if (!original) {
+    return { isDelegated: false };
+  }
+  if (!original.delegationActive || !original.delegateMemberId) {
+    return { originalMember: original, effectiveMember: original, isDelegated: false };
+  }
+
+  const nowMs = new Date(nowIso).getTime();
+  const startMs = original.delegationStart ? new Date(original.delegationStart).getTime() : -Infinity;
+  // Make end date inclusive to end of day if YYYY-MM-DD format
+  const endMs = original.delegationEnd
+    ? original.delegationEnd.length === 10
+      ? new Date(`${original.delegationEnd}T23:59:59.999Z`).getTime()
+      : new Date(original.delegationEnd).getTime()
+    : Infinity;
+
+  if (nowMs < startMs || nowMs > endMs) {
+    return { originalMember: original, effectiveMember: original, isDelegated: false };
+  }
+
+  const delegate = directory.find(
+    (m) => m.memberId === original.delegateMemberId || m.uid === original.delegateMemberId
+  );
+  if (!delegate) {
+    return { originalMember: original, effectiveMember: original, isDelegated: false };
+  }
+
+  return {
+    originalMember: original,
+    effectiveMember: delegate,
+    isDelegated: true,
+    delegationLabel: `بالتفويض عن ${original.name}`,
+  };
+}
+
+/**
+ * Evaluates whether a user/member is authorized to apply a given official corporate/department stamp.
+ */
+export function canUserUseStamp(
+  stamp: OfficialStamp,
+  user: Pick<UserProfile, 'uid' | 'role' | 'departmentId'> | Pick<DirectoryMember, 'memberId' | 'uid' | 'role' | 'departmentId'>
+): boolean {
+  if (user.role === 'admin') return true;
+  const userIds = [
+    'uid' in user ? user.uid : undefined,
+    'memberId' in user ? user.memberId : undefined,
+  ].filter(Boolean) as string[];
+
+  if (stamp.allowedMemberIds && stamp.allowedMemberIds.length > 0) {
+    if (userIds.some((id) => stamp.allowedMemberIds?.includes(id))) {
+      return true;
+    }
+  }
+
+  const roleMatches = stamp.allowedRoles.includes(user.role);
+  if (!roleMatches) return false;
+
+  // Company-wide stamp (no department restriction) OR matching department
+  if (!stamp.departmentId || stamp.departmentId === 'all') {
+    return true;
+  }
+  return stamp.departmentId === user.departmentId;
+}
+
+/**
+ * Evaluates whether a user can delete an envelope (strictly drafts, creator or admin).
+ */
+export function canDeleteEnvelope(
+  envelope: Pick<Envelope, 'status' | 'createdByUid'>,
+  user: Pick<UserProfile, 'uid' | 'role'> | null | undefined
+): boolean {
+  if (!user) return false;
+  if (envelope.status !== 'draft') return false;
+  if (user.role === 'admin') return true;
+  return !envelope.createdByUid || envelope.createdByUid === user.uid;
+}
+
+/**
+ * Computes SLA status (`on_track`, `at_risk`, `overdue`, `none`) and crisp Arabic time label.
+ */
+export function computeSlaStatus(
+  envelope: Pick<Envelope, 'status' | 'slaHours' | 'dueAt' | 'createdAt'>,
+  nowMs: number = Date.now()
+): {
+  state: SlaState;
+  label: string;
+  remainingHours: number | null;
+} {
+  if (envelope.status !== 'in_progress') {
+    return { state: 'none', label: '', remainingHours: null };
+  }
+
+  let dueMs: number | null = null;
+  if (envelope.dueAt) {
+    const parsed = new Date(envelope.dueAt).getTime();
+    if (!Number.isNaN(parsed)) dueMs = parsed;
+  } else if (envelope.slaHours) {
+    const startMs = new Date(envelope.createdAt).getTime();
+    if (!Number.isNaN(startMs)) dueMs = startMs + envelope.slaHours * 3600 * 1000;
+  }
+
+  if (dueMs === null) {
+    return { state: 'none', label: '', remainingHours: null };
+  }
+
+  const totalWindowMs = (envelope.slaHours || 48) * 3600 * 1000;
+  const diffMs = dueMs - nowMs;
+  const remainingHours = Math.round((diffMs / (3600 * 1000)) * 10) / 10;
+
+  if (diffMs < 0) {
+    const overdueHours = Math.max(1, Math.ceil(Math.abs(diffMs) / (3600 * 1000)));
+    const label =
+      overdueHours >= 24
+        ? `متأخر بـ ${Math.floor(overdueHours / 24)} يوم`
+        : `متأخر بـ ${overdueHours} ساعة`;
+    return { state: 'overdue', label, remainingHours };
+  }
+
+  const ratio = diffMs / Math.max(1, totalWindowMs);
+  const hrsLeft = Math.max(1, Math.ceil(diffMs / (3600 * 1000)));
+  const timeText =
+    hrsLeft >= 24
+      ? `متبقي ${Math.floor(hrsLeft / 24)} يوم و ${hrsLeft % 24} س`
+      : `متبقي ${hrsLeft} ساعة`;
+
+  if (ratio <= 0.25) {
+    return { state: 'at_risk', label: `قريب التأخير · ${timeText}`, remainingHours };
+  }
+  return { state: 'on_track', label: `ضمن المهلة · ${timeText}`, remainingHours };
+}
+
+/**
+ * Clamps field position & size strictly inside document page boundaries (0..100%).
+ */
+export function clampFieldGeometry<
+  T extends Pick<SignatureField, 'x' | 'y' | 'width' | 'height'>
+>(field: T): T {
+  const width = round2(
+    Math.min(FIELD_LIMITS.maxWidth, Math.max(FIELD_LIMITS.minWidth, field.width))
+  );
+  const height = round2(
+    Math.min(FIELD_LIMITS.maxHeight, Math.max(FIELD_LIMITS.minHeight, field.height))
+  );
+  const x = round2(Math.min(100 - width, Math.max(0, field.x)));
+  const y = round2(Math.min(100 - height, Math.max(0, field.y)));
+
+  return {
+    ...field,
+    x,
+    y,
+    width,
+    height,
+  };
+}
+
+/**
+ * Computes updated field geometry when dragging any of the 8 resize handles.
+ */
+export function resizeFieldFromHandle<
+  T extends Pick<SignatureField, 'x' | 'y' | 'width' | 'height'>
+>(initial: T, handle: ResizeHandle, dxPct: number, dyPct: number): T {
+  let { x, y, width, height } = initial;
+
+  if (handle.includes('e')) {
+    const maxW = Math.min(FIELD_LIMITS.maxWidth, 100 - x);
+    width = Math.min(maxW, Math.max(FIELD_LIMITS.minWidth, initial.width + dxPct));
+  }
+  if (handle.includes('w')) {
+    const rightEdge = initial.x + initial.width;
+    const rawX = Math.max(0, Math.min(rightEdge - FIELD_LIMITS.minWidth, initial.x + dxPct));
+    const clampedW = Math.min(FIELD_LIMITS.maxWidth, rightEdge - rawX);
+    x = rightEdge - clampedW;
+    width = clampedW;
+  }
+  if (handle.includes('s')) {
+    const maxH = Math.min(FIELD_LIMITS.maxHeight, 100 - y);
+    height = Math.min(maxH, Math.max(FIELD_LIMITS.minHeight, initial.height + dyPct));
+  }
+  if (handle.includes('n')) {
+    const bottomEdge = initial.y + initial.height;
+    const rawY = Math.max(0, Math.min(bottomEdge - FIELD_LIMITS.minHeight, initial.y + dyPct));
+    const clampedH = Math.min(FIELD_LIMITS.maxHeight, bottomEdge - rawY);
+    y = bottomEdge - clampedH;
+    height = clampedH;
+  }
+
+  return clampFieldGeometry({ ...initial, x, y, width, height });
+}
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+/**
+ * Normalizes phone number (supports Arabic-Indic digits) into pure international digits for WhatsApp.
+ */
+export function normalizeWhatsAppPhone(raw: string): string {
+  const arabicDigits = '٠١٢٣٤٥٦٧٨٩';
+  const converted = raw.replace(/[٠-٩]/g, (ch) => String(arabicDigits.indexOf(ch)));
+  let digits = converted.replace(/[^\d]/g, '');
+  if (digits.startsWith('00')) {
+    digits = digits.slice(2);
+  }
+  return digits;
+}
+
+/**
+ * Builds a complete Arabic WhatsApp message + direct WhatsApp Web URL.
+ */
+export function buildWhatsAppNotification(params: {
+  recipientName: string;
+  phone: string;
+  documentTitle: string;
+  referenceNumber: string;
+  role: 'signer' | 'cc';
+  sequenceOrder: number;
+  totalSigners: number;
+  noteText?: string;
+  signingUrl?: string;
+  isSlaReminder?: boolean;
+}): { message: string; waWebUrl: string; digits: string } {
+  const digits = normalizeWhatsAppPhone(params.phone);
+  const roleLine =
+    params.role === 'signer'
+      ? `دوركم في تسلسل التوقيع: الطرف رقم (${params.sequenceOrder} من ${params.totalSigners}).`
+      : `تمت إضافتكم للاطلاع والمراجعة على هذا المستند.`;
+
+  const intro = params.isSlaReminder
+    ? `تذكير عاجل بانتهاء المهلة الزمنية (SLA) لمراجعة وتوقيع المستند التالي عبر منصة وثّق:`
+    : `يرجى التكرم بمراجعة ${params.role === 'signer' ? 'وتوقيع' : 'والاطلاع على'} المستند التالي عبر منصة وثّق:`;
+
+  const lines = [
+    `السلام عليكم أ. ${params.recipientName}،`,
+    intro,
+    `• المستند: ${params.documentTitle}`,
+    `• الرقم المرجعي: ${params.referenceNumber}`,
+    `• ${roleLine}`,
+  ];
+
+  if (params.noteText && params.noteText.trim()) {
+    lines.push(`• ملاحظة مرفقة: ${params.noteText.trim()}`);
+  }
+  if (params.signingUrl && params.signingUrl.trim()) {
+    lines.push(`رابط المستند المباشر: ${params.signingUrl.trim()}`);
+  }
+  lines.push(`مع التحية — منصة وثّق للتوقيع الإلكتروني`);
+
+  const message = lines.join('\n');
+  const waWebUrl = digits
+    ? `https://wa.me/${digits}?text=${encodeURIComponent(message)}`
+    : `https://wa.me/?text=${encodeURIComponent(message)}`;
+
+  return { message, waWebUrl, digits };
+}
+
+/**
+ * Interpolates {{variable}} placeholders in a Word template text.
+ */
+export function interpolateTemplateText(
+  text: string,
+  values: Record<string, string>
+): string {
+  return text.replace(/\{\{\s*([^}]+?)\s*\}\}/g, (_match, rawKey: string) => {
+    const key = rawKey.trim();
+    const val = values[key];
+    return val !== undefined && val.trim() !== '' ? val : `{{${key}}}`;
+  });
+}
+
+/**
+ * Extracts unique {{variable}} keys from template sections.
+ */
+export function extractTemplateVariables(text: string): string[] {
+  const keys = new Set<string>();
+  const regex = /\{\{\s*([^}]+?)\s*\}\}/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(text)) !== null) {
+    keys.add(match[1].trim());
+  }
+  return Array.from(keys);
+}
+
+/**
+ * Builds initial variable values when creating a new envelope from a template:
+ * Creator fields receive their defaultValue; signer-only fields stay empty until their turn.
+ */
+export function buildInitialTemplateVariables(template: WordTemplate): Record<string, string> {
+  const defaults: Record<string, string> = {};
+  for (const v of template.variables) {
+    const owner = v.filledBy || 'creator';
+    defaults[v.key] = owner === 'creator' || owner === 'any' ? v.defaultValue : '';
+  }
+  return defaults;
+}
+
+/**
+ * Resolves the live name of a signer by sequential order (1..3), falling back to the
+ * template's configured default name when a signer slot is absent.
+ */
+export function resolveTabularSignerName(
+  signers: Signer[] | undefined,
+  order: number,
+  fallbackName: string
+): string {
+  const match = signers?.find((s) => s.role === 'signer' && s.order === order);
+  return match?.name?.trim() ? match.name : fallbackName;
+}
+
+/**
+ * Generates pre-aligned signature & date fields positioned inside the official tabular sheet cells.
+ */
+export function buildTabularDefaultFields(
+  placements: TabularFieldPlacement[],
+  signers: Signer[],
+  idPrefix = `fld-tab-${Date.now()}`
+): SignatureField[] {
+  const result: SignatureField[] = [];
+  placements.forEach((p, idx) => {
+    const signer = signers.find((s) => s.role === 'signer' && s.order === p.signerOrder);
+    if (!signer) return;
+    result.push(
+      clampFieldGeometry({
+        id: `${idPrefix}-${idx}`,
+        signerId: signer.id,
+        type: p.type,
+        page: 1,
+        x: p.x,
+        y: p.y,
+        width: p.width,
+        height: p.height,
+        label: p.type === 'signature' ? `توقيع ${signer.name}` : p.label,
+        required: true,
+      })
+    );
+  });
+  return result;
+}
+
+/**
+ * Renders a WordTemplate + variable values into an A4 DocumentPage snapshot.
+ */
+export function buildTemplatePage(
+  template: WordTemplate,
+  values: Record<string, string>
+) {
+  const mergedValues: Record<string, string> = {};
+  for (const v of template.variables) {
+    const owner = v.filledBy || 'creator';
+    mergedValues[v.key] =
+      values[v.key] !== undefined
+        ? values[v.key]
+        : owner === 'creator' || owner === 'any'
+        ? v.defaultValue
+        : '';
+  }
+  for (const [k, val] of Object.entries(values)) {
+    mergedValues[k] = val;
+  }
+
+  return {
+    pageNumber: 1,
+    width: 794,
+    height: 1123,
+    templateSnapshot: {
+      title: interpolateTemplateText(template.title, mergedValues),
+      refCode: template.refCode,
+      companyName: template.companyName,
+      dateLabel: mergedValues['التاريخ'] || new Date().toLocaleDateString('ar-SA-u-nu-latn'),
+      paragraphs: template.sections.map((sec) => ({
+        heading: sec.heading ? interpolateTemplateText(sec.heading, mergedValues) : undefined,
+        body: interpolateTemplateText(sec.body, mergedValues),
+      })),
+      footerNote: template.footerNote
+        ? interpolateTemplateText(template.footerNote, mergedValues)
+        : undefined,
+      ...(template.layoutType ? { layoutType: template.layoutType } : {}),
+      ...(template.tabularConfig ? { tabularConfig: template.tabularConfig } : {}),
+      ...(template.layoutType === 'tabular' ? { fieldDefinitions: template.variables } : {}),
+    },
+  };
+}
+
+/**
+ * Computes completion percentage and signed counts for an envelope.
+ */
+export function computeEnvelopeProgress(envelope: Pick<Envelope, 'signers'>): {
+  signedCount: number;
+  totalSigners: number;
+  ccCount: number;
+  percent: number;
+} {
+  const signers = envelope.signers.filter((s) => s.role === 'signer');
+  const ccCount = envelope.signers.filter((s) => s.role === 'cc').length;
+  const signedCount = signers.filter((s) => s.status === 'signed').length;
+  const totalSigners = signers.length;
+  const percent = totalSigners === 0 ? 0 : Math.round((signedCount / totalSigners) * 100);
+  return { signedCount, totalSigners, ccCount, percent };
+}
+
+/**
+ * Formats ISO timestamps consistently in Arabic date + 24h time with seconds.
+ */
+export function formatArabicDateTime(iso: string): string {
+  try {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    const datePart = d.toLocaleDateString('ar-SA-u-nu-latn', {
+      year: 'numeric',
+      month: 'short',
+      day: '2-digit',
+    });
+    const timePart = d.toLocaleTimeString('en-GB', {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    });
+    return `${datePart} · ${timePart}`;
+  } catch {
+    return iso;
+  }
+}
+
+/**
+ * Human-readable Arabic label for all 4 RBAC roles (including Supervisor / مشرف).
+ */
+export function getRoleLabel(role: UserRole): string {
+  switch (role) {
+    case 'admin':
+      return 'مدير نظام';
+    case 'manager':
+      return 'مدير إدارة';
+    case 'supervisor':
+      return 'مشرف';
+    case 'employee':
+    default:
+      return 'موظف';
+  }
+}
+
+/**
+ * Evaluates explicit RBAC capabilities per role.
+ */
+export function getRoleCapabilities(role: UserRole): {
+  canManageMembers: boolean;
+  canApproveSignatures: boolean;
+  canManageDepartments: boolean;
+  canManageWorkflows: boolean;
+  canTrackDepartment: boolean;
+  canSendSlaReminders: boolean;
+  summary: string;
+} {
+  switch (role) {
+    case 'admin':
+      return {
+        canManageMembers: true,
+        canApproveSignatures: true,
+        canManageDepartments: true,
+        canManageWorkflows: true,
+        canTrackDepartment: true,
+        canSendSlaReminders: true,
+        summary: 'صلاحيات كاملة لإدارة الأعضاء، اعتماد التوقيعات الثابتة، الإدارات، والأختام الرسمية.',
+      };
+    case 'manager':
+      return {
+        canManageMembers: false,
+        canApproveSignatures: false,
+        canManageDepartments: false,
+        canManageWorkflows: true,
+        canTrackDepartment: true,
+        canSendSlaReminders: true,
+        summary: 'اعتماد المعاملات، استخدام أختام الإدارة الرسمية، وإدارة مسارات الاعتماد.',
+      };
+    case 'supervisor':
+      return {
+        canManageMembers: false,
+        canApproveSignatures: false,
+        canManageDepartments: false,
+        canManageWorkflows: true,
+        canTrackDepartment: true,
+        canSendSlaReminders: true,
+        summary: 'متابعة معاملات الإدارة، إرسال تذكيرات مهل SLA، وإعداد مسارات الاعتماد ومراجعة المسودات.',
+      };
+    case 'employee':
+    default:
+      return {
+        canManageMembers: false,
+        canApproveSignatures: false,
+        canManageDepartments: false,
+        canManageWorkflows: false,
+        canTrackDepartment: false,
+        canSendSlaReminders: false,
+        summary: 'إنشاء المعاملات، التوقيع بالتوقيع الثابت المعتمد، وإضافة الملاحظات.',
+      };
+  }
+}
+
+/**
+ * Normalizes a 4-char activation code or phone-last-4 input (supports Arabic-Indic numerals).
+ */
+export function normalizeChallengeInput(raw: string): string {
+  const arabicDigits = '٠١٢٣٤٥٦٧٨٩';
+  return raw
+    .replace(/[٠-٩]/g, (ch) => String(arabicDigits.indexOf(ch)))
+    .replace(/[\s\-_]+/g, '')
+    .toUpperCase();
+}
+
+/**
+ * Extracts the last 4 digits from a phone number (supports Arabic-Indic numerals).
+ */
+export function extractPhoneLast4(rawPhone: string): string {
+  const digits = normalizeWhatsAppPhone(rawPhone);
+  if (digits.length < 4) return '';
+  return digits.slice(-4);
+}
+
+function randomCharsFromSet(alphabet: string, length: number): string {
+  const bytes = new Uint8Array(length);
+  if (typeof globalThis.crypto !== 'undefined' && globalThis.crypto.getRandomValues) {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < length; i++) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  let out = '';
+  for (let i = 0; i < length; i++) {
+    out += alphabet[bytes[i] % alphabet.length];
+  }
+  return out;
+}
+
+/**
+ * Generates a URL-safe, Firestore-ID-valid single-use member invitation token.
+ */
+export function generateInviteToken(): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789';
+  return `INV-${randomCharsFromSet(alphabet, 14)}`;
+}
+
+/**
+ * Generates an unambiguous 4-character alphanumeric activation code shown in Admin Panel.
+ */
+export function generateActivationCode(length = 4): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  return randomCharsFromSet(alphabet, length);
+}
+
+/**
+ * Computes SHA-256 hex digest of `${token}:${normalizedCode}` using Web Crypto API.
+ */
+export async function hashInviteVerificationCode(token: string, rawCode: string): Promise<string> {
+  const normalized = normalizeChallengeInput(rawCode);
+  const input = `${token}:${normalized}`;
+  const data = new TextEncoder().encode(input);
+  const hashBuffer = await globalThis.crypto.subtle.digest('SHA-256', data);
+  return Array.from(new Uint8Array(hashBuffer))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+/**
+ * Verifies user-supplied 4-character challenge code or last 4 phone digits against stored SHA-256 hash.
+ */
+export async function verifyInviteChallenge(
+  token: string,
+  inputCode: string,
+  expectedHash: string
+): Promise<boolean> {
+  const normalized = normalizeChallengeInput(inputCode);
+  if (normalized.length < 4) return false;
+  const computed = await hashInviteVerificationCode(token, normalized);
+  return computed === expectedHash;
+}
+
+/**
+ * Validates whether a MemberInvitation is active, pending, and unexpired.
+ */
+export function isInviteValid(
+  invite: Pick<MemberInvitation, 'status' | 'expiresAt'> | null | undefined,
+  nowMs: number = Date.now()
+): { valid: boolean; reason?: string } {
+  if (!invite) {
+    return { valid: false, reason: 'رابط الدعوة غير صالح أو غير موجود.' };
+  }
+  if (invite.status === 'accepted') {
+    return {
+      valid: false,
+      reason: 'تم استخدام رابط الدعوة هذا مسبقاً لتفعيل الحساب. يمكنك تسجيل الدخول مباشرة بحسابك.',
+    };
+  }
+  if (invite.status === 'revoked') {
+    return {
+      valid: false,
+      reason: 'تم إلغاء رابط الدعوة هذا أو استبداله برابط أحدث من قِبل مدير النظام.',
+    };
+  }
+  const expMs = new Date(invite.expiresAt).getTime();
+  if (!Number.isNaN(expMs) && expMs < nowMs) {
+    return {
+      valid: false,
+      reason: 'انتهت صلاحية رابط الدعوة. يرجى طلب تجديد الرابط من مدير النظام.',
+    };
+  }
+  return { valid: true };
+}
+
+/**
+ * Builds an Arabic WhatsApp onboarding invitation message + wa.me link for a newly registered member.
+ */
+export function buildMemberInviteWhatsApp(params: {
+  memberName: string;
+  role: UserRole;
+  departmentName: string;
+  phone: string;
+  inviteUrl: string;
+  verificationMode: InviteVerificationMode;
+  plainVerificationCode?: string;
+  includeCodeInMessage: boolean;
+  organizationName?: string;
+}): { message: string; waWebUrl: string; digits: string } {
+  const digits = normalizeWhatsAppPhone(params.phone);
+  const org = params.organizationName || 'شركة آفاق الأعمال المتقدمة المحدودة';
+  const roleLabel = getRoleLabel(params.role);
+
+  const lines = [
+    `السلام عليكم أ. ${params.memberName}،`,
+    `تم تسجيلك كعضو في منصة «وثّق» للتوقيع الإلكتروني التابعة لـ ${org}.`,
+    `• الإدارة: ${params.departmentName}`,
+    `• الصلاحية: ${roleLabel}`,
+    ``,
+    `لتفعيل حسابك (بأي بريد إلكتروني رسمي أو شخصي مع كلمة مرور، أو بحساب Google) ورفع توقيعك الثابت، افتح الرابط التالي:`,
+    params.inviteUrl,
+  ];
+
+  if (params.verificationMode === 'phone_last4') {
+    lines.push(`• التحقق عند الدخول: أدخل آخر 4 أرقام من رقم جوالك المسجل لدينا.`);
+  } else if (params.includeCodeInMessage && params.plainVerificationCode) {
+    lines.push(`• رمز التفعيل (4 خانات): ${params.plainVerificationCode}`);
+  } else {
+    lines.push(`• التحقق عند الدخول: سيطلب منك رمز التفعيل المكون من 4 خانات (تواصل مع مدير النظام لاستلامه).`);
+  }
+
+  lines.push(`ملاحظة: الرابط صالح للاستخدام مرة واحدة فقط خلال 72 ساعة.`);
+  lines.push(`مع التحية — إدارة النظام في منصة وثّق`);
+
+  const message = lines.join('\n');
+  const waWebUrl = digits
+    ? `https://wa.me/${digits}?text=${encodeURIComponent(message)}`
+    : `https://wa.me/?text=${encodeURIComponent(message)}`;
+
+  return { message, waWebUrl, digits };
+}
+

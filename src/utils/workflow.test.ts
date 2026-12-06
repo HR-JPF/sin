@@ -1,0 +1,641 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  buildInitialTemplateVariables,
+  buildMemberInviteWhatsApp,
+  buildTabularDefaultFields,
+  buildVerificationRecord,
+  buildWhatsAppNotification,
+  canDeleteEnvelope,
+  canSignerSignNow,
+  canUserSignWithFixedSignature,
+  canUserUseStamp,
+  clampFieldGeometry,
+  computeEnvelopeProgress,
+  computeSlaStatus,
+  extractPhoneLast4,
+  extractTemplateVariables,
+  generateActivationCode,
+  generateInviteToken,
+  getActiveSigner,
+  getRoleCapabilities,
+  getRoleLabel,
+  getSignerFieldCompletion,
+  getSignerFormFieldCompletion,
+  getTemplateFieldsForRole,
+  hashInviteVerificationCode,
+  interpolateTemplateText,
+  isInviteValid,
+  moveSignerInSequence,
+  normalizeChallengeInput,
+  normalizeWhatsAppPhone,
+  reorderSignersById,
+  resizeFieldFromHandle,
+  resolveEffectiveSigner,
+  resolveTabularSignerName,
+  syncSignerTurnStatuses,
+  verifyInviteChallenge,
+} from './workflow.ts';
+import { DEFAULT_FINANCIAL_COMMITMENT_TEMPLATE } from '../data/seedData.ts';
+import type { DirectoryMember, Envelope, OfficialStamp, Signer } from '../types.ts';
+
+function makeSigner(overrides: Partial<Signer> & { id: string; name: string }): Signer {
+  return {
+    roleTitle: 'مدير',
+    department: 'الإدارة',
+    phone: '+966500000000',
+    role: 'signer',
+    order: 1,
+    color: '#0F766E',
+    status: 'waiting',
+    ...overrides,
+  };
+}
+
+test('sequential ordering: moving & reordering preserves 1..N for signers and keeps CC at order 0', () => {
+  const initial: Signer[] = [
+    makeSigner({ id: 's1', name: 'الأول', order: 1 }),
+    makeSigner({ id: 's2', name: 'الثاني', order: 2 }),
+    makeSigner({ id: 's3', name: 'الثالث', order: 3 }),
+    makeSigner({ id: 'cc1', name: 'للاطلاع', role: 'cc', order: 0 }),
+  ];
+
+  const movedUp = moveSignerInSequence(initial, 's3', 'up');
+  assert.deepEqual(
+    movedUp.map((s) => ({ id: s.id, order: s.order })),
+    [
+      { id: 's1', order: 1 },
+      { id: 's3', order: 2 },
+      { id: 's2', order: 3 },
+      { id: 'cc1', order: 0 },
+    ]
+  );
+
+  const reordered = reorderSignersById(movedUp, 's2', 's1');
+  assert.deepEqual(
+    reordered.map((s) => ({ id: s.id, order: s.order })),
+    [
+      { id: 's2', order: 1 },
+      { id: 's1', order: 2 },
+      { id: 's3', order: 3 },
+      { id: 'cc1', order: 0 },
+    ]
+  );
+});
+
+test('sequential enforcement blocks signer #2 until signer #1 signs, and advances automatically', () => {
+  const signers = syncSignerTurnStatuses(
+    [
+      makeSigner({ id: 's1', name: 'خالد', order: 1 }),
+      makeSigner({ id: 's2', name: 'سارة', order: 2 }),
+      makeSigner({ id: 'cc1', name: 'نورة', role: 'cc', order: 0 }),
+    ],
+    true,
+    'in_progress'
+  );
+
+  assert.equal(signers[0].status, 'active');
+  assert.equal(signers[1].status, 'waiting');
+  assert.equal(signers[2].status, 'active');
+
+  const check1 = canSignerSignNow({ signers, enforceSequence: true, status: 'in_progress' }, 's1');
+  const check2 = canSignerSignNow({ signers, enforceSequence: true, status: 'in_progress' }, 's2');
+  const checkCC = canSignerSignNow({ signers, enforceSequence: true, status: 'in_progress' }, 'cc1');
+
+  assert.equal(check1.allowed, true);
+  assert.equal(check2.allowed, false);
+  assert.equal(check2.blockingSigner?.id, 's1');
+  assert.equal(checkCC.allowed, false);
+
+  const afterFirstSigned = syncSignerTurnStatuses(
+    signers.map((s) => (s.id === 's1' ? { ...s, status: 'signed' as const } : s)),
+    true,
+    'in_progress'
+  );
+
+  assert.equal(getActiveSigner({ signers: afterFirstSigned, enforceSequence: true })?.id, 's2');
+  assert.equal(
+    canSignerSignNow({ signers: afterFirstSigned, enforceSequence: true, status: 'in_progress' }, 's2').allowed,
+    true
+  );
+});
+
+test('returned and rejected envelopes block signing', () => {
+  const signers = [makeSigner({ id: 's1', name: 'خالد', order: 1, status: 'active' })];
+  assert.equal(canSignerSignNow({ signers, enforceSequence: true, status: 'returned' }, 's1').allowed, false);
+  assert.equal(canSignerSignNow({ signers, enforceSequence: true, status: 'rejected' }, 's1').allowed, false);
+});
+
+test('multi-field completion gate requires ALL assigned fields (signature + stamp + date) before finalizing turn', () => {
+  const fields = [
+    {
+      id: 'f1',
+      signerId: 's1',
+      type: 'signature' as const,
+      page: 1,
+      x: 10,
+      y: 70,
+      width: 24,
+      height: 9,
+      label: 'توقيع',
+      required: true,
+      value: 'data:image/png;base64,AAA',
+    },
+    {
+      id: 'f2',
+      signerId: 's1',
+      type: 'stamp' as const,
+      page: 1,
+      x: 40,
+      y: 70,
+      width: 18,
+      height: 8,
+      label: 'ختم',
+      required: false,
+      value: undefined,
+    },
+    {
+      id: 'f3',
+      signerId: 's1',
+      type: 'date' as const,
+      page: 1,
+      x: 65,
+      y: 70,
+      width: 15,
+      height: 5,
+      label: 'التاريخ',
+      required: false,
+      value: undefined,
+    },
+  ];
+
+  // After placing ONLY signature, turn MUST NOT be ready to finalize (2 fields remaining!)
+  const partial = getSignerFieldCompletion({ fields }, 's1');
+  assert.equal(partial.totalFields, 3);
+  assert.equal(partial.completedFields, 1);
+  assert.equal(partial.allCompleted, false);
+  assert.equal(partial.canFinalizeTurn, false);
+  assert.equal(partial.remainingFields.length, 2);
+
+  // After placing stamp + date too, all fields are complete and finalize unlocks
+  const allFilled = fields.map((f) => ({ ...f, value: f.value || 'filled' }));
+  const ready = getSignerFieldCompletion({ fields: allFilled }, 's1');
+  assert.equal(ready.completedFields, 3);
+  assert.equal(ready.allCompleted, true);
+  assert.equal(ready.canFinalizeTurn, true);
+});
+
+test('fixed signature approval gate blocks unregistered or pending employees until admin approves', () => {
+  assert.equal(
+    canUserSignWithFixedSignature({ signatureStatus: 'unregistered' }).ready,
+    false
+  );
+  assert.equal(
+    canUserSignWithFixedSignature({ signatureStatus: 'pending_approval' }).ready,
+    false
+  );
+  assert.equal(
+    canUserSignWithFixedSignature({
+      signatureStatus: 'approved',
+      approvedSignatureUrl: 'data:image/png;base64,XYZ',
+    }).ready,
+    true
+  );
+});
+
+test('out-of-office delegation resolves active delegate within date window and ignores expired delegation', () => {
+  const directory: DirectoryMember[] = [
+    {
+      memberId: 'm-ceo',
+      orgId: 'afaq-corp',
+      name: 'فهد الدوسري',
+      roleTitle: 'الرئيس التنفيذي',
+      departmentId: 'dept-exec',
+      departmentName: 'الإدارة العليا',
+      role: 'manager',
+      signatureStatus: 'approved',
+      approvedSignatureUrl: 'data:image/svg+xml,ceo',
+      delegationActive: true,
+      delegateMemberId: 'm-fin',
+      delegateName: 'سارة العتيبي',
+      delegationStart: '2026-11-20',
+      delegationEnd: '2026-11-30',
+      updatedAt: '2026-11-20T00:00:00.000Z',
+    },
+    {
+      memberId: 'm-fin',
+      orgId: 'afaq-corp',
+      name: 'سارة العتيبي',
+      roleTitle: 'المدير المالي',
+      departmentId: 'dept-fin',
+      departmentName: 'الإدارة المالية',
+      role: 'manager',
+      signatureStatus: 'approved',
+      approvedSignatureUrl: 'data:image/svg+xml,fin',
+      updatedAt: '2026-11-20T00:00:00.000Z',
+    },
+  ];
+
+  const signer = makeSigner({ id: 'sig-3', memberId: 'm-ceo', name: 'فهد الدوسري' });
+
+  const duringVacation = resolveEffectiveSigner(signer, directory, '2026-11-26T10:00:00.000Z');
+  assert.equal(duringVacation.isDelegated, true);
+  assert.equal(duringVacation.effectiveMember?.memberId, 'm-fin');
+  assert.equal(duringVacation.delegationLabel, 'بالتفويض عن فهد الدوسري');
+
+  const afterVacation = resolveEffectiveSigner(signer, directory, '2026-12-05T10:00:00.000Z');
+  assert.equal(afterVacation.isDelegated, false);
+  assert.equal(afterVacation.effectiveMember?.memberId, 'm-ceo');
+});
+
+test('official stamp RBAC allows authorized department/role/admin and blocks unauthorized employees', () => {
+  const financeStamp: OfficialStamp = {
+    id: 'st-fin',
+    orgId: 'afaq-corp',
+    name: 'ختم الإدارة المالية المعتمد',
+    departmentId: 'dept-fin',
+    departmentName: 'الإدارة المالية',
+    imageUrl: 'data:image/svg+xml,stamp',
+    allowedRoles: ['manager'],
+    allowedMemberIds: [],
+    createdAt: '2026-11-01T00:00:00.000Z',
+    updatedAt: '2026-11-01T00:00:00.000Z',
+  };
+
+  assert.equal(
+    canUserUseStamp(financeStamp, { uid: 'u1', role: 'admin', departmentId: 'dept-it' }),
+    true
+  );
+  assert.equal(
+    canUserUseStamp(financeStamp, { uid: 'u2', role: 'manager', departmentId: 'dept-fin' }),
+    true
+  );
+  assert.equal(
+    canUserUseStamp(financeStamp, { uid: 'u3', role: 'manager', departmentId: 'dept-hr' }),
+    false
+  );
+  assert.equal(
+    canUserUseStamp(financeStamp, { uid: 'u4', role: 'employee', departmentId: 'dept-fin' }),
+    false
+  );
+});
+
+test('draft-only deletion guard permits creator/admin on drafts and blocks non-drafts', () => {
+  assert.equal(
+    canDeleteEnvelope({ status: 'draft', createdByUid: 'u1' }, { uid: 'u1', role: 'employee' }),
+    true
+  );
+  assert.equal(
+    canDeleteEnvelope({ status: 'draft', createdByUid: 'u1' }, { uid: 'u2', role: 'employee' }),
+    false
+  );
+  assert.equal(
+    canDeleteEnvelope({ status: 'draft', createdByUid: 'u1' }, { uid: 'adm', role: 'admin' }),
+    true
+  );
+  assert.equal(
+    canDeleteEnvelope({ status: 'in_progress', createdByUid: 'u1' }, { uid: 'adm', role: 'admin' }),
+    false
+  );
+});
+
+test('SLA status calculation distinguishes on_track, at_risk (<25% remaining), and overdue', () => {
+  const createdAt = '2026-11-25T00:00:00.000Z';
+  const dueAt = '2026-11-27T00:00:00.000Z'; // 48h window
+
+  const onTrack = computeSlaStatus(
+    { status: 'in_progress', slaHours: 48, dueAt, createdAt },
+    new Date('2026-11-25T12:00:00.000Z').getTime()
+  );
+  assert.equal(onTrack.state, 'on_track');
+
+  const atRisk = computeSlaStatus(
+    { status: 'in_progress', slaHours: 48, dueAt, createdAt },
+    new Date('2026-11-26T16:00:00.000Z').getTime() // 8h left out of 48h = 16.6%
+  );
+  assert.equal(atRisk.state, 'at_risk');
+
+  const overdue = computeSlaStatus(
+    { status: 'in_progress', slaHours: 48, dueAt, createdAt },
+    new Date('2026-11-27T05:00:00.000Z').getTime()
+  );
+  assert.equal(overdue.state, 'overdue');
+});
+
+test('field geometry clamping and 8-handle resizing keep coordinates strictly within page bounds', () => {
+  const clamped = clampFieldGeometry({ x: -10, y: 98, width: 90, height: 2 });
+  assert.equal(clamped.width, 70);
+  assert.equal(clamped.height, 3.5);
+  assert.equal(clamped.x, 0);
+  assert.equal(clamped.y, 96.5);
+
+  const initial = { x: 20, y: 30, width: 20, height: 10 };
+  const resizedSE = resizeFieldFromHandle(initial, 'se', 15, 5);
+  assert.deepEqual(resizedSE, { x: 20, y: 30, width: 35, height: 15 });
+
+  const resizedNW = resizeFieldFromHandle(initial, 'nw', -5, -4);
+  assert.deepEqual(resizedNW, { x: 15, y: 26, width: 25, height: 14 });
+});
+
+test('WhatsApp phone normalization and public QR verification record omit PII', () => {
+  assert.equal(normalizeWhatsAppPhone('+٩٦٦ ٥٠-١٢٣-٤٥٦٧'), '966501234567');
+
+  const payload = buildWhatsAppNotification({
+    recipientName: 'سارة العتيبي',
+    phone: '+966 55 222 3344',
+    documentTitle: 'أمر شراء رقم 418',
+    referenceNumber: 'PO-2026-0418',
+    role: 'signer',
+    sequenceOrder: 2,
+    totalSigners: 3,
+    isSlaReminder: true,
+  });
+  assert.ok(payload.waWebUrl.startsWith('https://wa.me/966552223344?text='));
+  assert.ok(payload.message.includes('SLA'));
+
+  const mockEnvelope = {
+    id: 'env-1',
+    referenceNumber: 'PO-1',
+    verificationCode: 'WTHQ-TEST1234',
+    title: 'أمر شراء',
+    sourceType: 'template',
+    fileName: 'a.docx',
+    pages: [],
+    status: 'completed',
+    enforceSequence: true,
+    createdBy: 'أحمد',
+    createdAt: '2026-11-25T00:00:00.000Z',
+    updatedAt: '2026-11-26T00:00:00.000Z',
+    signers: [
+      makeSigner({
+        id: 's1',
+        name: 'خالد',
+        phone: '+966501112233',
+        email: 'secret@company.com',
+        status: 'signed',
+      }),
+    ],
+    fields: [],
+    notes: [],
+    events: [],
+  } as Envelope;
+
+  const ver = buildVerificationRecord(mockEnvelope);
+  assert.equal(ver.verificationCode, 'WTHQ-TEST1234');
+  assert.equal('phone' in ver.signersSummary[0], false);
+  assert.equal('email' in ver.signersSummary[0], false);
+});
+
+test('Word template interpolation and envelope progress', () => {
+  const text = 'المورد {{اسم_المورد}} بقيمة {{ القيمة }}';
+  assert.deepEqual(extractTemplateVariables(text), ['اسم_المورد', 'القيمة']);
+  assert.equal(
+    interpolateTemplateText(text, { اسم_المورد: 'المدار', القيمة: '50,000 ر.س' }),
+    'المورد المدار بقيمة 50,000 ر.س'
+  );
+
+  const progress = computeEnvelopeProgress({
+    signers: [
+      makeSigner({ id: '1', name: 'أ', status: 'signed' }),
+      makeSigner({ id: '2', name: 'ب', status: 'active' }),
+      makeSigner({ id: '3', name: 'ج', role: 'cc', status: 'active' }),
+    ],
+  });
+  assert.deepEqual(progress, { signedCount: 1, totalSigners: 2, ccCount: 1, percent: 50 });
+});
+
+test('tabular template role ownership partitions creator, signer_2 (Finance), and signer_3 (CEO) fields', () => {
+  const vars = DEFAULT_FINANCIAL_COMMITMENT_TEMPLATE.variables;
+  const creatorFields = getTemplateFieldsForRole(vars, 'creator');
+  const signer1Fields = getTemplateFieldsForRole(vars, 'signer', 1);
+  const signer2Fields = getTemplateFieldsForRole(vars, 'signer', 2);
+  const signer3Fields = getTemplateFieldsForRole(vars, 'signer', 3);
+
+  assert.deepEqual(
+    creatorFields.map((f) => f.key),
+    ['الإدارة', 'نوع_الإلتزام', 'المبلغ', 'اسم_الجهة', 'المبررات']
+  );
+  assert.equal(signer1Fields.length, 0);
+  assert.deepEqual(
+    signer2Fields.map((f) => f.key),
+    ['مدرج_بالموازنة', 'توصيات_المدير_المالي']
+  );
+  assert.deepEqual(
+    signer3Fields.map((f) => f.key),
+    ['قرار_الرئيس_التنفيذي', 'ملاحظات_الرئيس_التنفيذي']
+  );
+
+  // Initial variables populate creator defaults while keeping approver-only fields blank
+  const initial = buildInitialTemplateVariables(DEFAULT_FINANCIAL_COMMITMENT_TEMPLATE);
+  assert.equal(initial['الإدارة'], 'إدارة المشتريات');
+  assert.equal(initial['مدرج_بالموازنة'], '');
+  assert.equal(initial['قرار_الرئيس_التنفيذي'], '');
+});
+
+test('tabular completion gate blocks Signer #2 finalization until required budget Yes/No AND canvas fields are completed', () => {
+  const vars = DEFAULT_FINANCIAL_COMMITMENT_TEMPLATE.variables;
+  const financeCanvasFields = [
+    {
+      id: 'f-sig-2',
+      signerId: 's2',
+      type: 'signature' as const,
+      page: 1,
+      x: 53,
+      y: 62.3,
+      width: 31,
+      height: 6.3,
+      label: 'توقيع المدير المالي',
+      required: true,
+      value: 'data:image/svg+xml,salman',
+    },
+    {
+      id: 'f-dt-2',
+      signerId: 's2',
+      type: 'date' as const,
+      page: 1,
+      x: 11,
+      y: 63.1,
+      width: 26,
+      height: 4.7,
+      label: 'تاريخ اعتماد المدير المالي',
+      required: true,
+      value: '2026/12/01',
+    },
+  ];
+
+  // Missing required budget Yes/No -> MUST block turn finalization even if signature & date are stamped
+  const formOnly = getSignerFormFieldCompletion(vars, {}, 2);
+  assert.equal(formOnly.allRequiredFormFieldsCompleted, false);
+  assert.equal(formOnly.missingRequiredFormFields.length, 1);
+  assert.equal(formOnly.missingRequiredFormFields[0].key, 'مدرج_بالموازنة');
+
+  const blocked = getSignerFieldCompletion(
+    { fields: financeCanvasFields, templateVariables: { مدرج_بالموازنة: '' } },
+    's2',
+    vars,
+    2
+  );
+  assert.equal(blocked.canFinalizeTurn, false);
+  assert.equal(blocked.missingFormFields.length, 1);
+
+  // Once Finance chooses "نعم", canFinalizeTurn unlocks
+  const unlocked = getSignerFieldCompletion(
+    { fields: financeCanvasFields, templateVariables: { مدرج_بالموازنة: 'نعم' } },
+    's2',
+    vars,
+    2
+  );
+  assert.equal(unlocked.canFinalizeTurn, true);
+  assert.equal(unlocked.missingFormFields.length, 0);
+});
+
+test('tabular default field placement maps all 6 signature/date cells to signers #1, #2, #3 and syncs live names', () => {
+  const signers: Signer[] = [
+    makeSigner({ id: 'sig-1', name: 'خالد المنصور', order: 1 }),
+    makeSigner({ id: 'sig-2', name: 'سلمان رده المالكي', order: 2 }),
+    makeSigner({ id: 'sig-3', name: 'د. عبدالله بن علي آل دربه', order: 3 }),
+  ];
+
+  const placements = DEFAULT_FINANCIAL_COMMITMENT_TEMPLATE.tabularConfig!.defaultFieldPlacements;
+  const generated = buildTabularDefaultFields(placements, signers, 'test');
+
+  assert.equal(generated.length, 6);
+  assert.equal(generated.filter((f) => f.signerId === 'sig-1').length, 2);
+  assert.equal(generated.filter((f) => f.signerId === 'sig-2').length, 2);
+  assert.equal(generated.filter((f) => f.signerId === 'sig-3').length, 2);
+
+  // Live signer name sync overrides fallback when signer changes
+  assert.equal(resolveTabularSignerName(signers, 2, 'افتراضي'), 'سلمان رده المالكي');
+  const replacedSigners = signers.map((s) => (s.order === 2 ? { ...s, name: 'سارة العتيبي' } : s));
+  assert.equal(resolveTabularSignerName(replacedSigners, 2, 'سلمان رده المالكي'), 'سارة العتيبي');
+  assert.equal(resolveTabularSignerName([], 3, 'د. عبدالله بن علي آل دربه'), 'د. عبدالله بن علي آل دربه');
+});
+
+test('supervisor role (مشرف) labels, capabilities, and official stamp RBAC work correctly', () => {
+  assert.equal(getRoleLabel('supervisor'), 'مشرف');
+  assert.equal(getRoleLabel('manager'), 'مدير إدارة');
+  assert.equal(getRoleLabel('admin'), 'مدير نظام');
+  assert.equal(getRoleLabel('employee'), 'موظف');
+
+  const supCaps = getRoleCapabilities('supervisor');
+  assert.equal(supCaps.canTrackDepartment, true);
+  assert.equal(supCaps.canManageWorkflows, true);
+  assert.equal(supCaps.canSendSlaReminders, true);
+  assert.equal(supCaps.canManageMembers, false);
+  assert.equal(supCaps.canApproveSignatures, false);
+
+  const empCaps = getRoleCapabilities('employee');
+  assert.equal(empCaps.canTrackDepartment, false);
+  assert.equal(empCaps.canManageWorkflows, false);
+
+  const deptStamp: OfficialStamp = {
+    id: 'st-proc',
+    orgId: 'afaq-corp',
+    name: 'ختم متابعة المشتريات',
+    departmentId: 'dept-proc',
+    departmentName: 'إدارة المشتريات',
+    imageUrl: 'data:image/svg+xml,stamp',
+    allowedRoles: ['manager', 'supervisor'],
+    allowedMemberIds: [],
+    createdAt: '2026-11-01T00:00:00.000Z',
+    updatedAt: '2026-11-01T00:00:00.000Z',
+  };
+  assert.equal(
+    canUserUseStamp(deptStamp, { uid: 'u-sup', role: 'supervisor', departmentId: 'dept-proc' }),
+    true
+  );
+  assert.equal(
+    canUserUseStamp(deptStamp, { uid: 'u-sup2', role: 'supervisor', departmentId: 'dept-fin' }),
+    false
+  );
+});
+
+test('member invite challenge hashing supports random 4-char codes, phone last-4, Arabic digits, and rejects wrong codes', async () => {
+  const token = generateInviteToken();
+  assert.match(token, /^INV-[A-Za-z0-9]{14}$/);
+
+  const code = generateActivationCode(4);
+  assert.equal(code.length, 4);
+  assert.match(code, /^[A-Z2-9]{4}$/);
+
+  assert.equal(extractPhoneLast4('+966 55 123 4567'), '4567');
+  assert.equal(extractPhoneLast4('٠٥٥١٢٣٩٨٧٦'), '9876');
+  assert.equal(normalizeChallengeInput(' w7-k٤ '), 'W7K4');
+
+  const demoToken = 'INV-DEMO2026YASR';
+  const expectedHash = await hashInviteVerificationCode(demoToken, 'W7K4');
+  assert.equal(expectedHash.length, 64);
+  assert.equal(expectedHash, 'acb27ac34beaa292d4416ac6255467ffdcc31201b2a5320d5aabe5f16bfc4dd2');
+
+  assert.equal(await verifyInviteChallenge(demoToken, 'w7k4', expectedHash), true);
+  assert.equal(await verifyInviteChallenge(demoToken, 'W7K٤', expectedHash), true);
+  assert.equal(await verifyInviteChallenge(demoToken, 'XXXX', expectedHash), false);
+  assert.equal(await verifyInviteChallenge(demoToken, 'W7K', expectedHash), false);
+
+  const phoneHash = await hashInviteVerificationCode(token, '4567');
+  assert.equal(await verifyInviteChallenge(token, '٤٥٦٧', phoneHash), true);
+  assert.equal(await verifyInviteChallenge(token, '4568', phoneHash), false);
+});
+
+test('invite validity checks enforce pending status and 72h expiration window', () => {
+  const now = new Date('2026-12-01T12:00:00.000Z').getTime();
+  assert.equal(isInviteValid(null, now).valid, false);
+  assert.equal(
+    isInviteValid({ status: 'pending', expiresAt: '2026-12-04T12:00:00.000Z' }, now).valid,
+    true
+  );
+  assert.equal(
+    isInviteValid({ status: 'pending', expiresAt: '2026-11-30T12:00:00.000Z' }, now).valid,
+    false
+  );
+  assert.equal(
+    isInviteValid({ status: 'accepted', expiresAt: '2026-12-04T12:00:00.000Z' }, now).valid,
+    false
+  );
+  assert.equal(
+    isInviteValid({ status: 'revoked', expiresAt: '2026-12-04T12:00:00.000Z' }, now).valid,
+    false
+  );
+});
+
+test('WhatsApp member invite payload respects code inclusion toggle and phone_last4 mode', () => {
+  const withCode = buildMemberInviteWhatsApp({
+    memberName: 'ياسر الغامدي',
+    role: 'supervisor',
+    departmentName: 'الإدارة المالية',
+    phone: '+966 55 888 7766',
+    inviteUrl: 'https://wathiq.example/?invite=INV-DEMO2026YASR',
+    verificationMode: 'random_code',
+    plainVerificationCode: 'W7K4',
+    includeCodeInMessage: true,
+  });
+  assert.equal(withCode.digits, '966558887766');
+  assert.ok(withCode.waWebUrl.startsWith('https://wa.me/966558887766?text='));
+  assert.ok(withCode.message.includes('مشرف'));
+  assert.ok(withCode.message.includes('W7K4'));
+  assert.ok(withCode.message.includes('INV-DEMO2026YASR'));
+
+  const withoutCode = buildMemberInviteWhatsApp({
+    memberName: 'ياسر الغامدي',
+    role: 'employee',
+    departmentName: 'الإدارة المالية',
+    phone: '+966 55 888 7766',
+    inviteUrl: 'https://wathiq.example/?invite=INV-DEMO2026YASR',
+    verificationMode: 'random_code',
+    plainVerificationCode: 'W7K4',
+    includeCodeInMessage: false,
+  });
+  assert.equal(withoutCode.message.includes('W7K4'), false);
+
+  const phoneLast4 = buildMemberInviteWhatsApp({
+    memberName: 'ياسر الغامدي',
+    role: 'employee',
+    departmentName: 'الإدارة المالية',
+    phone: '+966 55 888 7766',
+    inviteUrl: 'https://wathiq.example/?invite=INV-DEMO2026YASR',
+    verificationMode: 'phone_last4',
+    includeCodeInMessage: true,
+  });
+  assert.ok(phoneLast4.message.includes('آخر 4 أرقام'));
+});
+
