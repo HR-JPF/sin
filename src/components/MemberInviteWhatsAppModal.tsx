@@ -1,104 +1,148 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   Copy,
   ExternalLink,
   Eye,
+  Globe,
   KeyRound,
+  Mail,
   MessageSquare,
-  RefreshCw,
-  Smartphone,
+  Send,
   X,
 } from 'lucide-react';
-import type {
-  DirectoryMember,
-  InviteVerificationMode,
-  MemberAdminInviteMeta,
-} from '../types';
+import type { DirectoryMember, MemberAdminInviteMeta } from '../types';
 import {
-  buildMemberInviteWhatsApp,
-  formatArabicDateTime,
+  buildMemberCredentialsWhatsApp,
+  getEffectiveAppBaseUrl,
   getRoleLabel,
+  getSavedPublicAppUrl,
+  isDevPreviewOrigin,
+  savePublicAppUrl,
 } from '../utils/workflow';
 
 interface MemberInviteWhatsAppModalProps {
   isOpen: boolean;
   member: DirectoryMember | null;
   adminMeta: MemberAdminInviteMeta | null;
-  regenerating: boolean;
+  authMode: 'firebase' | 'demo';
   onClose: () => void;
-  onRegenerateInvite: (
-    member: DirectoryMember,
-    mode: InviteVerificationMode,
-    phone: string,
-    email?: string
-  ) => Promise<void> | void;
-  onPreviewInvite: (token: string) => void;
+  onSendPasswordResetEmail: (email: string) => Promise<void>;
+  onPreviewFirstLogin?: (member: DirectoryMember, tempPassword?: string) => void;
 }
 
 export function MemberInviteWhatsAppModal({
   isOpen,
   member,
   adminMeta,
-  regenerating,
+  authMode,
   onClose,
-  onRegenerateInvite,
-  onPreviewInvite,
+  onSendPasswordResetEmail,
+  onPreviewFirstLogin,
 }: MemberInviteWhatsAppModalProps) {
   const [phoneInput, setPhoneInput] = useState('');
-  const [includeCode, setIncludeCode] = useState(true);
-  const [regenMode, setRegenMode] = useState<InviteVerificationMode>('random_code');
-  const [copiedField, setCopiedField] = useState<'link' | 'code' | 'msg' | null>(null);
-  const [regenError, setRegenError] = useState<string | null>(null);
+  const [copiedField, setCopiedField] = useState<'email' | 'password' | 'link' | 'msg' | null>(null);
+  const [publicUrlInput, setPublicUrlInput] = useState('');
+  const [effectiveBaseUrl, setEffectiveBaseUrl] = useState(() => getEffectiveAppBaseUrl());
+  const [urlNotice, setUrlNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [resetSending, setResetSending] = useState(false);
+  const [resetFeedback, setResetFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(
+    null
+  );
 
   useEffect(() => {
     if (!isOpen || !member) return;
     setPhoneInput(adminMeta?.phone || member.phone || '+9665');
-    setRegenMode(adminMeta?.verificationMode || 'random_code');
-    setIncludeCode(true);
-    setRegenError(null);
     setCopiedField(null);
+    setPublicUrlInput(getSavedPublicAppUrl());
+    setEffectiveBaseUrl(getEffectiveAppBaseUrl());
+    setUrlNotice(null);
+    setResetFeedback(null);
   }, [isOpen, member, adminMeta]);
 
-  const inviteUrl = useMemo(() => {
-    if (!adminMeta?.inviteToken) return '';
-    return `${window.location.origin}/?invite=${encodeURIComponent(adminMeta.inviteToken)}`;
-  }, [adminMeta?.inviteToken]);
+  const memberEmail = adminMeta?.email || member?.email || '';
+  const tempPassword =
+    member?.mustChangePassword !== false ? adminMeta?.tempPassword || '' : '';
+  const usingDevPreviewUrl = isDevPreviewOrigin(effectiveBaseUrl);
 
   const waPayload = useMemo(() => {
-    if (!member || !adminMeta) return null;
-    return buildMemberInviteWhatsApp({
+    if (!member) return null;
+    return buildMemberCredentialsWhatsApp({
       memberName: member.name,
       role: member.role,
       departmentName: member.departmentName,
       phone: phoneInput,
-      inviteUrl,
-      verificationMode: adminMeta.verificationMode,
-      plainVerificationCode: adminMeta.plainVerificationCode,
-      includeCodeInMessage: includeCode,
+      email: memberEmail || 'البريد المسجّل لدى الإدارة',
+      tempPassword: tempPassword || undefined,
+      mustChangePassword: Boolean(member.mustChangePassword && tempPassword),
+      loginUrl: effectiveBaseUrl,
     });
-  }, [member, adminMeta, phoneInput, inviteUrl, includeCode]);
+  }, [member, phoneInput, memberEmail, tempPassword, effectiveBaseUrl]);
 
   if (!isOpen || !member) return null;
 
-  const copyText = async (value: string, key: 'link' | 'code' | 'msg') => {
+  const copyText = async (
+    value: string,
+    key: 'email' | 'password' | 'link' | 'msg'
+  ) => {
     try {
       await navigator.clipboard.writeText(value);
       setCopiedField(key);
       setTimeout(() => setCopiedField((prev) => (prev === key ? null : prev)), 2000);
     } catch {
-      // Fallback ignored silently
+      // Ignore clipboard restriction
     }
   };
 
-  const handleRegenerate = async () => {
-    setRegenError(null);
+  const handleSavePublicUrl = () => {
+    const trimmed = publicUrlInput.trim();
+    if (!trimmed) {
+      savePublicAppUrl('');
+      setEffectiveBaseUrl(getEffectiveAppBaseUrl());
+      setUrlNotice({ kind: 'ok', text: 'تمت العودة إلى رابط المتصفح الحالي.' });
+      return;
+    }
+    const saved = savePublicAppUrl(trimmed);
+    if (!saved) {
+      setUrlNotice({
+        kind: 'err',
+        text: 'يرجى إدخال رابط صحيح يبدأ بـ https:// (مثال: رابط Deploy العام).',
+      });
+      return;
+    }
+    if (isDevPreviewOrigin(saved)) {
+      setUrlNotice({
+        kind: 'err',
+        text: 'هذا رابط تطوير مؤقت (ais-dev) ولن يفتح لدى الموظفين. الصق الرابط العام بعد النشر (Deploy).',
+      });
+      return;
+    }
+    setPublicUrlInput(saved);
+    setEffectiveBaseUrl(saved);
+    setUrlNotice({ kind: 'ok', text: 'تم حفظ رابط المنصة العام وتحديث رسالة الواتساب فوراً.' });
+  };
+
+  const handleSendReset = async () => {
+    if (!memberEmail) {
+      setResetFeedback({ kind: 'err', text: 'لا يوجد بريد إلكتروني مسجّل لهذا العضو.' });
+      return;
+    }
+    setResetSending(true);
+    setResetFeedback(null);
     try {
-      await onRegenerateInvite(member, regenMode, phoneInput.trim(), adminMeta?.email);
+      await onSendPasswordResetEmail(memberEmail);
+      setResetFeedback({
+        kind: 'ok',
+        text: `تم إرسال رابط تعيين كلمة مرور جديدة إلى ${memberEmail}.`,
+      });
     } catch (err) {
-      setRegenError(
-        err instanceof Error ? err.message : 'تعذر إنشاء أو تجديد رابط الدعوة. يرجى التحقق من رقم الجوال.'
-      );
+      setResetFeedback({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'تعذر إرسال رابط إعادة التعيين.',
+      });
+    } finally {
+      setResetSending(false);
     }
   };
 
@@ -107,7 +151,7 @@ export function MemberInviteWhatsAppModal({
       dir="rtl"
       role="dialog"
       aria-modal="true"
-      aria-labelledby="member-invite-modal-title"
+      aria-labelledby="member-credentials-modal-title"
       className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 p-4 overflow-y-auto"
     >
       <div className="w-full max-w-xl rounded-2xl bg-white border border-slate-200 overflow-hidden my-auto">
@@ -115,11 +159,11 @@ export function MemberInviteWhatsAppModal({
         <div className="flex items-start justify-between gap-3 px-6 py-4 border-b border-slate-200 bg-slate-50/70">
           <div>
             <h2
-              id="member-invite-modal-title"
+              id="member-credentials-modal-title"
               className="text-base font-bold text-slate-900 flex items-center gap-2"
             >
               <MessageSquare className="h-4 w-4 text-emerald-700" />
-              <span>دعوة تفعيل العضوية عبر واتساب</span>
+              <span>إرسال بيانات الدخول عبر واتساب</span>
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
               {member.name} · {member.departmentName} · {getRoleLabel(member.role)}
@@ -128,247 +172,235 @@ export function MemberInviteWhatsAppModal({
           <button
             type="button"
             onClick={onClose}
-            aria-label="إغلاق نافذة الدعوة"
+            aria-label="إغلاق النافذة"
             className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 cursor-pointer"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="p-6 space-y-5 max-h-[78vh] overflow-y-auto">
-          {regenError && (
-            <div className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-800">
-              {regenError}
-            </div>
-          )}
-
-          {!adminMeta ? (
-            <div className="rounded-xl border border-slate-200 bg-slate-50 p-5 space-y-4">
-              <div className="text-xs text-slate-700 leading-relaxed">
-                لا يوجد رابط دعوة نشط حالياً لهذا العضو. أدخل رقم الجوال واختر طريقة التحقق ثم اضغط
-                لإنشاء رابط هجين جديد صالح لمدة 72 ساعة.
+        <div className="p-6 space-y-4 max-h-[78vh] overflow-y-auto">
+          {/* Credentials Card: Email + Random Temporary Password */}
+          <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-bold text-slate-900">
+                <KeyRound className="h-4 w-4 text-[#0F766E]" />
+                <span>بيانات الدخول المُنشأة للحساب</span>
               </div>
-              <div className="space-y-2">
-                <label className="block text-xs font-semibold text-slate-700">
-                  رقم الجوال (واتساب)
-                </label>
-                <input
-                  type="tel"
-                  dir="ltr"
-                  value={phoneInput}
-                  onChange={(e) => setPhoneInput(e.target.value)}
-                  placeholder="+9665XXXXXXXX"
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-mono focus:border-[#0F766E] focus:outline-none"
-                />
-              </div>
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => setRegenMode('random_code')}
-                  className={`rounded-lg border px-3 py-2 text-xs font-semibold cursor-pointer ${
-                    regenMode === 'random_code'
-                      ? 'border-[#0F766E] bg-[#0F766E]/10 text-[#0F766E]'
-                      : 'border-slate-200 bg-white text-slate-600'
-                  }`}
-                >
-                  كود عشوائي (4 خانات)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setRegenMode('phone_last4')}
-                  className={`rounded-lg border px-3 py-2 text-xs font-semibold cursor-pointer ${
-                    regenMode === 'phone_last4'
-                      ? 'border-[#0F766E] bg-[#0F766E]/10 text-[#0F766E]'
-                      : 'border-slate-200 bg-white text-slate-600'
-                  }`}
-                >
-                  آخر 4 أرقام من الجوال
-                </button>
-              </div>
-              <button
-                type="button"
-                disabled={regenerating}
-                onClick={handleRegenerate}
-                className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-[#0F766E] hover:bg-[#0D5C56] disabled:opacity-50 px-4 py-2.5 text-xs font-semibold text-white cursor-pointer"
+              <span
+                className={`text-[11px] font-semibold ${
+                  member.mustChangePassword ? 'text-amber-700' : 'text-emerald-700'
+                }`}
               >
-                <RefreshCw className={`h-3.5 w-3.5 ${regenerating ? 'animate-spin' : ''}`} />
-                <span>{regenerating ? 'جاري إنشاء الرابط...' : 'إنشاء رابط دعوة جديد'}</span>
-              </button>
+                {member.mustChangePassword
+                  ? 'سيُجبر الموظف على تغيير كلمة المرور عند أول دخول'
+                  : 'تم تغيير كلمة المرور من قِبل الموظف'}
+              </span>
             </div>
-          ) : (
-            <>
-              {/* Verification Code & Mode Card */}
-              <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-xs font-bold text-slate-900">
-                    {adminMeta.verificationMode === 'random_code' ? (
-                      <>
-                        <KeyRound className="h-4 w-4 text-[#0F766E]" />
-                        <span>رمز التفعيل العشوائي (4 خانات)</span>
-                      </>
-                    ) : (
-                      <>
-                        <Smartphone className="h-4 w-4 text-[#0F766E]" />
-                        <span>التحقق عبر آخر 4 أرقام من الجوال</span>
-                      </>
-                    )}
-                  </div>
-                  <span className="text-[11px] font-mono tabular-nums text-slate-500">
-                    صالح حتى: {formatArabicDateTime(adminMeta.expiresAt)}
-                  </span>
-                </div>
 
-                <div className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-white px-4 py-3">
-                  <div>
-                    <div className="text-[11px] text-slate-500">
-                      {adminMeta.verificationMode === 'random_code'
-                        ? 'الرمز المطلوب عند فتح الرابط'
-                        : 'آخر 4 أرقام من الجوال المسجّل'}
-                    </div>
-                    <div
-                      dir="ltr"
-                      data-testid="invite-modal-plain-code"
-                      className="mt-0.5 text-2xl font-mono font-bold tracking-[0.35em] text-slate-900 tabular-nums"
-                    >
-                      {adminMeta.plainVerificationCode}
-                    </div>
+            {/* Email row */}
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-white px-3.5 py-2.5">
+              <div className="min-w-0">
+                <div className="text-[11px] text-slate-500 flex items-center gap-1">
+                  <Mail className="h-3 w-3" />
+                  <span>البريد الإلكتروني للدخول</span>
+                </div>
+                <div dir="ltr" className="text-xs font-mono font-semibold text-slate-900 truncate mt-0.5">
+                  {memberEmail || 'غير محدد'}
+                </div>
+              </div>
+              {memberEmail && (
+                <button
+                  type="button"
+                  onClick={() => copyText(memberEmail, 'email')}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 cursor-pointer shrink-0"
+                >
+                  {copiedField === 'email' ? (
+                    <Check className="h-3.5 w-3.5 text-emerald-600" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
+                  )}
+                  <span>{copiedField === 'email' ? 'نُسخ' : 'نسخ'}</span>
+                </button>
+              )}
+            </div>
+
+            {/* Temporary Password row (only while mustChangePassword is true) */}
+            {tempPassword ? (
+              <div className="flex items-center justify-between gap-3 rounded-lg border border-emerald-200 bg-white px-3.5 py-3">
+                <div>
+                  <div className="text-[11px] text-slate-500">كلمة المرور المؤقتة العشوائية</div>
+                  <div
+                    dir="ltr"
+                    data-testid="credentials-modal-temp-password"
+                    className="mt-0.5 text-xl font-mono font-bold tracking-[0.2em] text-slate-900 tabular-nums"
+                  >
+                    {tempPassword}
                   </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => copyText(tempPassword, 'password')}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 px-3 py-2 text-xs font-semibold text-slate-700 cursor-pointer shrink-0"
+                >
+                  {copiedField === 'password' ? (
+                    <>
+                      <Check className="h-3.5 w-3.5 text-emerald-600" />
+                      <span>تم النسخ</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3.5 w-3.5" />
+                      <span>نسخ كلمة المرور</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            ) : (
+              <div className="rounded-lg border border-slate-200 bg-white px-3.5 py-3 flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs text-slate-600">
+                  تم تأمين الحساب بكلمة مرور خاصة بالموظف. إذا نسيها يمكنك إرسال رابط إعادة تعيين لبريده.
+                </div>
+                {memberEmail && (
                   <button
                     type="button"
-                    onClick={() => copyText(adminMeta.plainVerificationCode, 'code')}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 px-3 py-2 text-xs font-semibold text-slate-700 cursor-pointer"
+                    disabled={resetSending}
+                    onClick={handleSendReset}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-slate-50 hover:bg-slate-100 disabled:opacity-50 px-3 py-1.5 text-xs font-semibold text-slate-800 cursor-pointer"
                   >
-                    {copiedField === 'code' ? (
-                      <>
-                        <Check className="h-3.5 w-3.5 text-emerald-600" />
-                        <span>تم النسخ</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="h-3.5 w-3.5" />
-                        <span>نسخ الرمز</span>
-                      </>
-                    )}
+                    <Send className="h-3.5 w-3.5 text-[#0F766E]" />
+                    <span>{resetSending ? 'جاري الإرسال...' : 'إرسال إعادة تعيين للبريد'}</span>
                   </button>
-                </div>
-
-                {adminMeta.verificationMode === 'random_code' && (
-                  <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={includeCode}
-                      onChange={(e) => setIncludeCode(e.target.checked)}
-                      className="h-3.5 w-3.5 accent-[#0F766E]"
-                    />
-                    <span>تضمين رمز التفعيل (4 خانات) داخل نص رسالة الواتساب</span>
-                  </label>
                 )}
               </div>
+            )}
 
-              {/* Hybrid Link + Phone */}
-              <div className="space-y-3">
-                <div className="space-y-1">
-                  <label className="block text-xs font-semibold text-slate-700">
-                    رابط التفعيل الهجين (صالح لمرة واحدة فقط)
-                  </label>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="text"
-                      readOnly
-                      dir="ltr"
-                      value={inviteUrl}
-                      className="flex-1 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-mono text-slate-700"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => copyText(inviteUrl, 'link')}
-                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 px-3 py-2 text-xs font-semibold text-slate-700 cursor-pointer shrink-0"
-                    >
-                      {copiedField === 'link' ? (
-                        <Check className="h-3.5 w-3.5 text-emerald-600" />
-                      ) : (
-                        <Copy className="h-3.5 w-3.5" />
-                      )}
-                      <span>{copiedField === 'link' ? 'نُسخ' : 'نسخ'}</span>
-                    </button>
-                  </div>
-                </div>
-
-                <div className="space-y-1">
-                  <label htmlFor="invite-wa-phone" className="block text-xs font-semibold text-slate-700">
-                    رقم جوال المستلم على واتساب
-                  </label>
-                  <input
-                    id="invite-wa-phone"
-                    type="tel"
-                    dir="ltr"
-                    value={phoneInput}
-                    onChange={(e) => setPhoneInput(e.target.value)}
-                    placeholder="+9665XXXXXXXX"
-                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-mono text-slate-900 focus:border-[#0F766E] focus:outline-none"
-                  />
-                </div>
+            {resetFeedback && (
+              <div
+                className={`text-[11px] font-medium ${
+                  resetFeedback.kind === 'ok' ? 'text-emerald-700' : 'text-rose-700'
+                }`}
+              >
+                {resetFeedback.text}
               </div>
+            )}
+          </div>
 
-              {/* WhatsApp Message Preview */}
-              {waPayload && (
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-slate-700">معاينة رسالة الواتساب</span>
-                    <button
-                      type="button"
-                      onClick={() => copyText(waPayload.message, 'msg')}
-                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0F766E] hover:underline cursor-pointer"
-                    >
-                      {copiedField === 'msg' ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-                      <span>{copiedField === 'msg' ? 'تم نسخ الرسالة' : 'نسخ نص الرسالة'}</span>
-                    </button>
-                  </div>
-                  <pre className="whitespace-pre-wrap font-sans text-xs text-slate-700 bg-emerald-50/40 border border-emerald-200/80 rounded-xl p-3.5 leading-relaxed">
-                    {waPayload.message}
-                  </pre>
-                </div>
+          {/* Public Platform URL setting (shows warning if ais-dev) */}
+          <div
+            className={`rounded-xl border p-3.5 space-y-2 ${
+              usingDevPreviewUrl
+                ? 'border-amber-300 bg-amber-50/80'
+                : 'border-slate-200 bg-slate-50/70'
+            }`}
+          >
+            <div className="flex items-start gap-2">
+              {usingDevPreviewUrl ? (
+                <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" />
+              ) : (
+                <Globe className="h-4 w-4 text-[#0F766E] shrink-0 mt-0.5" />
               )}
-
-              {/* Regenerate options */}
-              <div className="pt-2 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-xs">
-                  <span className="text-slate-500">عند التجديد:</span>
-                  <select
-                    aria-label="طريقة التحقق عند تجديد الرابط"
-                    value={regenMode}
-                    onChange={(e) => setRegenMode(e.target.value as InviteVerificationMode)}
-                    className="rounded-md border border-slate-200 bg-white px-2 py-1 text-xs text-slate-700"
-                  >
-                    <option value="random_code">كود عشوائي (4 خانات)</option>
-                    <option value="phone_last4">آخر 4 أرقام من الجوال</option>
-                  </select>
+              <div className="text-xs leading-relaxed">
+                <div className="font-bold text-slate-900">
+                  {usingDevPreviewUrl
+                    ? 'تنبيه: الرابط الحالي هو رابط المعاينة (ais-dev)'
+                    : 'رابط المنصة العام المرفق في الرسالة'}
                 </div>
+                <p className="text-[11px] text-slate-600 mt-0.5">
+                  {usingDevPreviewUrl
+                    ? 'الصق الرابط المنشور (بعد Deploy) هنا لفتحه مباشرة على جوال الموظف.'
+                    : 'يدخل الموظف مباشرة على هذا الرابط بالبريد الإلكتروني وكلمة المرور المؤقتة.'}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <input
+                type="url"
+                dir="ltr"
+                value={publicUrlInput}
+                onChange={(e) => setPublicUrlInput(e.target.value)}
+                placeholder={effectiveBaseUrl}
+                className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-mono text-slate-800 focus:border-[#0F766E] focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={handleSavePublicUrl}
+                className="rounded-lg bg-slate-900 hover:bg-slate-800 px-3 py-1.5 text-xs font-semibold text-white cursor-pointer shrink-0"
+              >
+                تحديث الرابط
+              </button>
+            </div>
+
+            {urlNotice && (
+              <div
+                className={`text-[11px] font-medium ${
+                  urlNotice.kind === 'ok' ? 'text-emerald-700' : 'text-rose-700'
+                }`}
+              >
+                {urlNotice.text}
+              </div>
+            )}
+          </div>
+
+          {/* Recipient WhatsApp Phone */}
+          <div className="space-y-1">
+            <label htmlFor="cred-wa-phone" className="block text-xs font-semibold text-slate-700">
+              رقم جوال الموظف على واتساب
+            </label>
+            <input
+              id="cred-wa-phone"
+              type="tel"
+              dir="ltr"
+              value={phoneInput}
+              onChange={(e) => setPhoneInput(e.target.value)}
+              placeholder="+9665XXXXXXXX"
+              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-mono text-slate-900 focus:border-[#0F766E] focus:outline-none"
+            />
+          </div>
+
+          {/* WhatsApp Message Preview */}
+          {waPayload && (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-slate-700">معاينة رسالة الواتساب</span>
                 <button
                   type="button"
-                  disabled={regenerating}
-                  onClick={handleRegenerate}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 cursor-pointer"
+                  onClick={() => copyText(waPayload.message, 'msg')}
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0F766E] hover:underline cursor-pointer"
                 >
-                  <RefreshCw className={`h-3.5 w-3.5 ${regenerating ? 'animate-spin' : ''}`} />
-                  <span>{regenerating ? 'جاري التجديد...' : 'تجديد الرابط والرمز'}</span>
+                  {copiedField === 'msg' ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                  <span>{copiedField === 'msg' ? 'تم نسخ الرسالة' : 'نسخ نص الرسالة'}</span>
                 </button>
               </div>
-            </>
+              <pre className="whitespace-pre-wrap font-sans text-xs text-slate-700 bg-emerald-50/40 border border-emerald-200/80 rounded-xl p-3.5 leading-relaxed">
+                {waPayload.message}
+              </pre>
+            </div>
           )}
         </div>
 
         {/* Footer Actions */}
-        {adminMeta && waPayload && (
+        {waPayload && (
           <div className="px-6 py-4 border-t border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2.5">
-            <button
-              type="button"
-              onClick={() => onPreviewInvite(adminMeta.inviteToken)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 px-3.5 py-2.5 text-xs font-semibold text-slate-800 cursor-pointer"
-            >
-              <Eye className="h-3.5 w-3.5 text-[#0F766E]" />
-              <span>معاينة صفحة التفعيل</span>
-            </button>
+            {authMode === 'demo' && member.mustChangePassword && onPreviewFirstLogin ? (
+              <button
+                type="button"
+                onClick={() => onPreviewFirstLogin(member, tempPassword)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 px-3.5 py-2.5 text-xs font-semibold text-slate-800 cursor-pointer"
+              >
+                <Eye className="h-3.5 w-3.5 text-[#0F766E]" />
+                <span>معاينة شاشة أول دخول للموظف</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onClose}
+                className="rounded-lg border border-slate-300 bg-white hover:bg-slate-100 px-4 py-2.5 text-xs font-semibold text-slate-700 cursor-pointer"
+              >
+                إغلاق
+              </button>
+            )}
 
             <a
               href={waPayload.waWebUrl}

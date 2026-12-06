@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Ban,
   Building2,
@@ -11,7 +11,6 @@ import {
   MessageSquare,
   Plus,
   Shield,
-  Smartphone,
   Stamp,
   Trash2,
   Upload,
@@ -23,7 +22,6 @@ import {
 import type {
   Department,
   DirectoryMember,
-  InviteVerificationMode,
   MemberAdminInviteMeta,
   OfficialStamp,
   SignatureChangeRequest,
@@ -35,6 +33,8 @@ import { formatArabicDateTime, getRoleLabel } from '../utils/workflow';
 interface AdminPanelViewProps {
   adminUid: string;
   adminName: string;
+  isFullAdmin: boolean;
+  initialTab?: 'requests' | 'members' | 'departments' | 'stamps';
   departments: Department[];
   directory: DirectoryMember[];
   adminInviteMeta: MemberAdminInviteMeta[];
@@ -48,15 +48,16 @@ interface AdminPanelViewProps {
   onSaveDepartment: (dept: Department, isNew: boolean) => Promise<void> | void;
   onDeleteDepartment: (deptId: string) => Promise<void> | void;
   onSaveMember: (member: DirectoryMember, isNew: boolean) => Promise<void> | void;
-  onCreateInvitedMember: (payload: {
+  onCreateDirectMember: (payload: {
     name: string;
     roleTitle: string;
+    employeeNumber?: string;
     departmentId: string;
     departmentName: string;
     role: UserRole;
+    canManageMembers?: boolean;
     phone: string;
-    email?: string;
-    verificationMode: InviteVerificationMode;
+    email: string;
   }) => Promise<void>;
   onOpenMemberInviteModal: (member: DirectoryMember) => void;
   onToggleMemberSuspended: (member: DirectoryMember) => Promise<void> | void;
@@ -69,6 +70,8 @@ type AdminTab = 'requests' | 'members' | 'departments' | 'stamps';
 export function AdminPanelView({
   adminUid,
   adminName,
+  isFullAdmin,
+  initialTab,
   departments,
   directory,
   adminInviteMeta,
@@ -78,24 +81,33 @@ export function AdminPanelView({
   onSaveDepartment,
   onDeleteDepartment,
   onSaveMember,
-  onCreateInvitedMember,
+  onCreateDirectMember,
   onOpenMemberInviteModal,
   onToggleMemberSuspended,
   onSaveStamp,
   onDeleteStamp,
 }: AdminPanelViewProps) {
-  const [tab, setTab] = useState<AdminTab>('members');
+  const [tab, setTab] = useState<AdminTab>(isFullAdmin ? initialTab || 'members' : 'members');
+
+  useEffect(() => {
+    if (!isFullAdmin) {
+      setTab('members');
+    } else if (initialTab) {
+      setTab(initialTab);
+    }
+  }, [isFullAdmin, initialTab]);
   const [adminNotes, setAdminNotes] = useState<Record<string, string>>({});
   const [copiedCodeMemberId, setCopiedCodeMemberId] = useState<string | null>(null);
 
-  // New Member + Invite Form
+  // Direct Member Account Provisioning Form (with auto-generated random temporary password)
   const [memberName, setMemberName] = useState('');
   const [memberTitle, setMemberTitle] = useState('');
+  const [memberEmployeeNo, setMemberEmployeeNo] = useState('');
   const [memberDeptId, setMemberDeptId] = useState(departments[0]?.id || 'dept-ops');
   const [memberRole, setMemberRole] = useState<UserRole>('employee');
+  const [memberCanManage, setMemberCanManage] = useState(false);
   const [memberPhone, setMemberPhone] = useState('+9665');
   const [memberEmail, setMemberEmail] = useState('');
-  const [verificationMode, setVerificationMode] = useState<InviteVerificationMode>('random_code');
   const [creatingMember, setCreatingMember] = useState(false);
   const [memberFormError, setMemberFormError] = useState<string | null>(null);
 
@@ -135,31 +147,39 @@ export function AdminPanelView({
     }
     const digitsOnly = memberPhone.replace(/\D/g, '');
     if (digitsOnly.length < 9) {
-      setMemberFormError('يرجى إدخال رقم جوال صحيح (9 أرقام على الأقل) لإرسال دعوة الواتساب.');
+      setMemberFormError('يرجى إدخال رقم جوال صحيح (9 أرقام على الأقل) لإرسال كلمة المرور عبر واتساب.');
+      return;
+    }
+    const cleanEmail = memberEmail.trim();
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setMemberFormError('يرجى إدخال بريد إلكتروني صحيح لإنشاء حساب الدخول للموظف.');
       return;
     }
 
     const dept = departments.find((d) => d.id === memberDeptId) || departments[0];
     setCreatingMember(true);
     try {
-      await onCreateInvitedMember({
+      await onCreateDirectMember({
         name: memberName.trim(),
         roleTitle: memberTitle.trim() || getRoleLabel(memberRole),
+        employeeNumber: memberEmployeeNo.trim() || undefined,
         departmentId: dept?.id || 'dept-ops',
         departmentName: dept?.name || 'العمليات وتقنية المعلومات',
-        role: memberRole,
+        role: isFullAdmin ? memberRole : memberRole === 'admin' ? 'manager' : memberRole,
+        canManageMembers: isFullAdmin ? memberCanManage : false,
         phone: memberPhone.trim(),
-        email: memberEmail.trim() || undefined,
-        verificationMode,
+        email: cleanEmail,
       });
       setMemberName('');
       setMemberTitle('');
+      setMemberEmployeeNo('');
       setMemberPhone('+9665');
       setMemberEmail('');
       setMemberRole('employee');
+      setMemberCanManage(false);
     } catch (err) {
       setMemberFormError(
-        err instanceof Error ? err.message : 'تعذر تسجيل العضو وإنشاء رابط الدعوة.'
+        err instanceof Error ? err.message : 'تعذر إنشاء حساب العضو. يرجى التحقق من البريد الإلكتروني.'
       );
     } finally {
       setCreatingMember(false);
@@ -246,55 +266,89 @@ export function AdminPanelView({
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900">
-            لوحة تحكم الأعضاء والإدارات
+            {isFullAdmin ? 'لوحة تحكم الأعضاء والإدارات' : 'إدارة الأعضاء وإضافة الحسابات'}
           </h1>
           <p className="text-xs sm:text-sm text-slate-500 mt-1">
-            تسجيل الأعضاء وإرسال دعوات الواتساب الهجينة، اعتماد التوقيعات الثابتة، وتوزيع الصلاحيات والأختام الرسمية.
+            {isFullAdmin
+              ? 'إنشاء حسابات الموظفين بكلمة مرور مؤقتة عشوائية عبر واتساب، اعتماد التوقيعات الثابتة، وتفويض صلاحية إضافة الأعضاء.'
+              : 'مفوّض من مدير النظام لإنشاء حسابات الموظفين وإرسال كلمات المرور المؤقتة عبر واتساب.'}
           </p>
         </div>
         <div className="text-xs text-slate-500 flex items-center gap-2">
           <Shield className="h-4 w-4 text-[#0F766E]" />
-          <span>المسؤول: {adminName}</span>
+          <span>{isFullAdmin ? `المسؤول: ${adminName}` : `مفوّض الإدارة: ${adminName}`}</span>
         </div>
       </div>
 
+      {/* Prominent Pending Signature Approval Alert Banner (Full Admin) */}
+      {isFullAdmin && pendingRequests.length > 0 && tab !== 'requests' && (
+        <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3.5 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-xs text-amber-950">
+            <Clock className="h-4 w-4 text-amber-700 shrink-0" />
+            <span>
+              يوجد <span className="font-bold">{pendingRequests.length}</span> طلب اعتماد توقيع
+              ثابت مرفوع من الموظفين بانتظار موافقتك.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setTab('requests')}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-amber-700 hover:bg-amber-800 px-3.5 py-1.5 text-xs font-semibold text-white cursor-pointer"
+          >
+            <Check className="h-3.5 w-3.5" />
+            <span>مراجعة واعتماد التواقيع الآن</span>
+          </button>
+        </div>
+      )}
+
       {/* Tabs */}
-      <div className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-slate-200/70 w-fit max-w-full overflow-x-auto">
-        {(
-          [
-            { id: 'members', label: 'الأعضاء والدعوات', icon: Users, count: directory.length },
-            {
-              id: 'requests',
-              label: 'طلبات اعتماد التوقيع',
-              icon: Lock,
-              count: pendingRequests.length,
-            },
-            { id: 'departments', label: 'الإدارات', icon: Building2, count: departments.length },
-            { id: 'stamps', label: 'الأختام الرسمية', icon: Stamp, count: stamps.length },
-          ] as const
-        ).map((t) => {
-          const Icon = t.icon;
-          return (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => setTab(t.id)}
-              className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                tab === t.id
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              <Icon className="h-3.5 w-3.5" />
-              <span>{t.label}</span>
-              <span className="font-mono text-[11px] tabular-nums text-slate-500">{t.count}</span>
-            </button>
-          );
-        })}
-      </div>
+      {isFullAdmin && (
+        <div className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-slate-200/70 w-fit max-w-full overflow-x-auto">
+          {(
+            [
+              { id: 'members', label: 'الأعضاء والحسابات', icon: Users, count: directory.length },
+              {
+                id: 'requests',
+                label: 'طلبات اعتماد التوقيع',
+                icon: Lock,
+                count: pendingRequests.length,
+              },
+              { id: 'departments', label: 'الإدارات', icon: Building2, count: departments.length },
+              { id: 'stamps', label: 'الأختام الرسمية', icon: Stamp, count: stamps.length },
+            ] as const
+          ).map((t) => {
+            const Icon = t.icon;
+            const highlightPending = t.id === 'requests' && pendingRequests.length > 0;
+            return (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setTab(t.id)}
+                className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                  tab === t.id
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : highlightPending
+                    ? 'text-amber-800 bg-amber-100/70 hover:bg-amber-100'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5" />
+                <span>{t.label}</span>
+                <span
+                  className={`font-mono text-[11px] tabular-nums ${
+                    highlightPending ? 'text-amber-800 font-bold' : 'text-slate-500'
+                  }`}
+                >
+                  {t.count}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       {/* TAB 1: Signature Approval & Change Requests */}
-      {tab === 'requests' && (
+      {isFullAdmin && tab === 'requests' && (
         <section className="space-y-4">
           {signatureRequests.length === 0 ? (
             <div className="bg-white border border-slate-200 rounded-xl p-12 text-center space-y-2">
@@ -412,10 +466,10 @@ export function AdminPanelView({
         </section>
       )}
 
-      {/* TAB 2: Members Registration, Activation Codes & RBAC */}
+      {/* TAB 2: Direct Member Account Provisioning, Temp Password & RBAC */}
       {tab === 'members' && (
         <div className="space-y-6">
-          {/* Registration + Hybrid Invite Creation Card (Full-width clean multi-column form) */}
+          {/* Direct Account Creation Card */}
           <form
             onSubmit={handleCreateMember}
             className="bg-white border border-slate-200 rounded-xl p-5 space-y-4"
@@ -424,38 +478,16 @@ export function AdminPanelView({
               <div>
                 <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2">
                   <UserPlus className="h-4 w-4 text-[#0F766E]" />
-                  <span>تسجيل عضو جديد وإنشاء دعوة واتساب</span>
+                  <span>إنشاء حساب عضو جديد وتوليد كلمة مرور مؤقتة</span>
                 </h2>
                 <p className="text-[11px] text-slate-500 mt-0.5">
-                  أدخل بيانات الموظف واختر طريقة التحقق لتوليد رابط تفعيل هجين يُرسل مباشرة عبر واتساب.
+                  يُنشئ النظام الحساب فوراً مع كلمة مرور عشوائية تُرسل للعضو عبر واتساب، ويُجبر على تغييرها عند أول تسجيل دخول.
                 </p>
               </div>
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setVerificationMode('random_code')}
-                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[11px] font-semibold cursor-pointer ${
-                    verificationMode === 'random_code'
-                      ? 'border-[#0F766E] bg-[#0F766E]/10 text-[#0F766E]'
-                      : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
-                  }`}
-                >
-                  <KeyRound className="h-3.5 w-3.5 shrink-0" />
-                  <span>كود عشوائي (4 خانات)</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setVerificationMode('phone_last4')}
-                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[11px] font-semibold cursor-pointer ${
-                    verificationMode === 'phone_last4'
-                      ? 'border-[#0F766E] bg-[#0F766E]/10 text-[#0F766E]'
-                      : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
-                  }`}
-                >
-                  <Smartphone className="h-3.5 w-3.5 shrink-0" />
-                  <span>آخر 4 أرقام للجوال</span>
-                </button>
-              </div>
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-600 bg-slate-100 rounded-lg px-2.5 py-1">
+                <KeyRound className="h-3.5 w-3.5 text-[#0F766E]" />
+                <span>التسجيل مغلق — عبر الإدارة والمفوّضين فقط</span>
+              </span>
             </div>
 
             {memberFormError && (
@@ -546,12 +578,13 @@ export function AdminPanelView({
 
               <div className="space-y-1 lg:col-span-2">
                 <label htmlFor="new-member-email" className="block text-[11px] font-semibold text-slate-600">
-                  البريد الإلكتروني (اختياري — شركة أو شخصي)
+                  البريد الإلكتروني (للدخول) <span className="text-rose-600">*</span>
                 </label>
                 <input
                   id="new-member-email"
                   type="email"
                   dir="ltr"
+                  required
                   value={memberEmail}
                   onChange={(e) => setMemberEmail(e.target.value)}
                   placeholder="name@company.com"
@@ -559,19 +592,44 @@ export function AdminPanelView({
                 />
               </div>
 
-              <div className="flex items-end lg:col-span-2">
+              <div className="space-y-1">
+                <label htmlFor="new-member-empno" className="block text-[11px] font-semibold text-slate-600">
+                  الرقم الوظيفي
+                </label>
+                <input
+                  id="new-member-empno"
+                  type="text"
+                  dir="ltr"
+                  value={memberEmployeeNo}
+                  onChange={(e) => setMemberEmployeeNo(e.target.value)}
+                  placeholder="EMP-1088"
+                  className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs font-mono focus:border-[#0F766E] focus:outline-none"
+                />
+              </div>
+
+              <div className="flex items-end">
                 <button
                   type="submit"
                   disabled={creatingMember}
-                  className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-[#0F766E] hover:bg-[#0D5C56] disabled:opacity-50 px-4 py-2 text-xs font-semibold text-white cursor-pointer"
+                  className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#0F766E] hover:bg-[#0D5C56] disabled:opacity-50 px-3 py-2 text-xs font-semibold text-white cursor-pointer"
                 >
-                  <UserPlus className="h-3.5 w-3.5" />
-                  <span>
-                    {creatingMember ? 'جاري التسجيل...' : 'إضافة العضو وإنشاء رابط الدعوة'}
-                  </span>
+                  <UserPlus className="h-3.5 w-3.5 shrink-0" />
+                  <span>{creatingMember ? 'جاري الإنشاء...' : 'إنشاء الحساب'}</span>
                 </button>
               </div>
             </div>
+
+            {isFullAdmin && (
+              <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer pt-1">
+                <input
+                  type="checkbox"
+                  checked={memberCanManage}
+                  onChange={(e) => setMemberCanManage(e.target.checked)}
+                  className="h-3.5 w-3.5 accent-[#0F766E]"
+                />
+                <span>منح هذا العضو صلاحية إضافة أعضاء جدد وإرسال بيانات الدخول</span>
+              </label>
+            )}
           </form>
 
           {/* Full-width Members Directory Table */}
@@ -582,8 +640,8 @@ export function AdminPanelView({
                   <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold text-slate-500">
                     <th className="py-3 px-4">العضو</th>
                     <th className="py-3 px-3">الإدارة</th>
-                    <th className="py-3 px-3">الصلاحية</th>
-                    <th className="py-3 px-3">الحالة ورمز التفعيل</th>
+                    <th className="py-3 px-3">الصلاحية والتفويض</th>
+                    <th className="py-3 px-3">حالة الحساب وكلمة المرور</th>
                     <th className="py-3 px-3">التوقيع الثابت</th>
                     <th className="py-3 px-4 text-left">إجراءات</th>
                   </tr>
@@ -593,6 +651,8 @@ export function AdminPanelView({
                     const meta = metaByMemberId.get(m.memberId);
                     const acctStatus = m.accountStatus || 'active';
                     const isSelf = m.uid === adminUid || m.memberId === adminUid;
+                    const emailDisplay = meta?.email || m.email || '';
+                    const pendingTempPassword = m.mustChangePassword ? meta?.tempPassword : undefined;
                     return (
                       <tr
                         key={m.memberId}
@@ -604,70 +664,99 @@ export function AdminPanelView({
                         <td className="py-3 px-4">
                           <div className="font-bold text-slate-900">{m.name}</div>
                           <div className="text-[11px] text-slate-500">{m.roleTitle}</div>
-                          {(m.employeeNumber || meta?.email) && (
-                            <div className="text-[10px] text-slate-400 font-mono mt-0.5 truncate max-w-[180px]">
+                          {(m.employeeNumber || emailDisplay) && (
+                            <div className="text-[10px] text-slate-400 font-mono mt-0.5 truncate max-w-[190px]">
                               {m.employeeNumber ? `#${m.employeeNumber}` : ''}
-                              {m.employeeNumber && meta?.email ? ' · ' : ''}
-                              {meta?.email || ''}
+                              {m.employeeNumber && emailDisplay ? ' · ' : ''}
+                              {emailDisplay}
                             </div>
                           )}
                         </td>
                         <td className="py-3 px-3">
-                          <select
-                            aria-label={`إدارة ${m.name}`}
-                            value={m.departmentId}
-                            onChange={(e) => {
-                              const dept = departments.find((d) => d.id === e.target.value);
-                              if (dept) {
-                                onSaveMember(
-                                  { ...m, departmentId: dept.id, departmentName: dept.name },
-                                  false
-                                );
-                              }
-                            }}
-                            className="rounded border border-slate-200 bg-white px-2 py-1 text-[11px] max-w-[150px]"
-                          >
-                            {departments.map((d) => (
-                              <option key={d.id} value={d.id}>
-                                {d.name}
-                              </option>
-                            ))}
-                          </select>
+                          {isFullAdmin ? (
+                            <select
+                              aria-label={`إدارة ${m.name}`}
+                              value={m.departmentId}
+                              onChange={(e) => {
+                                const dept = departments.find((d) => d.id === e.target.value);
+                                if (dept) {
+                                  onSaveMember(
+                                    { ...m, departmentId: dept.id, departmentName: dept.name },
+                                    false
+                                  );
+                                }
+                              }}
+                              className="rounded border border-slate-200 bg-white px-2 py-1 text-[11px] max-w-[150px]"
+                            >
+                              {departments.map((d) => (
+                                <option key={d.id} value={d.id}>
+                                  {d.name}
+                                </option>
+                              ))}
+                            </select>
+                          ) : (
+                            <span className="text-[11px] text-slate-700">{m.departmentName}</span>
+                          )}
                         </td>
-                        <td className="py-3 px-3">
-                          <select
-                            aria-label={`صلاحية ${m.name}`}
-                            value={m.role}
-                            onChange={(e) =>
-                              onSaveMember({ ...m, role: e.target.value as UserRole }, false)
-                            }
-                            className="rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold"
-                          >
-                            <option value="employee">{getRoleLabel('employee')}</option>
-                            <option value="supervisor">{getRoleLabel('supervisor')}</option>
-                            <option value="manager">{getRoleLabel('manager')}</option>
-                            <option value="admin">{getRoleLabel('admin')}</option>
-                          </select>
+                        <td className="py-3 px-3 space-y-1.5">
+                          {isFullAdmin ? (
+                            <>
+                              <select
+                                aria-label={`صلاحية ${m.name}`}
+                                value={m.role}
+                                onChange={(e) =>
+                                  onSaveMember({ ...m, role: e.target.value as UserRole }, false)
+                                }
+                                className="rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold"
+                              >
+                                <option value="employee">{getRoleLabel('employee')}</option>
+                                <option value="supervisor">{getRoleLabel('supervisor')}</option>
+                                <option value="manager">{getRoleLabel('manager')}</option>
+                                <option value="admin">{getRoleLabel('admin')}</option>
+                              </select>
+                              {m.role !== 'admin' && (
+                                <label className="flex items-center gap-1.5 text-[10px] text-slate-600 cursor-pointer whitespace-nowrap">
+                                  <input
+                                    type="checkbox"
+                                    aria-label={`منح ${m.name} صلاحية إضافة الأعضاء`}
+                                    checked={Boolean(m.canManageMembers)}
+                                    onChange={(e) =>
+                                      onSaveMember(
+                                        { ...m, canManageMembers: e.target.checked },
+                                        false
+                                      )
+                                    }
+                                    className="h-3 w-3 accent-[#0F766E]"
+                                  />
+                                  <span>صلاحية إضافة أعضاء</span>
+                                </label>
+                              )}
+                            </>
+                          ) : (
+                            <span className="text-[11px] font-semibold text-slate-800">
+                              {getRoleLabel(m.role)}
+                            </span>
+                          )}
                         </td>
                         <td className="py-3 px-3 whitespace-nowrap">
-                          {acctStatus === 'invited' ? (
+                          {acctStatus === 'suspended' ? (
+                            <span className="text-[11px] font-bold text-rose-700">موقوف مؤقتاً</span>
+                          ) : m.mustChangePassword ? (
                             <div className="space-y-1">
                               <div className="text-[11px] font-semibold text-amber-700">
-                                دعوة معلّقة
+                                بانتظار تغيير كلمة المرور
                               </div>
-                              {meta?.plainVerificationCode && (
+                              {pendingTempPassword && (
                                 <button
                                   type="button"
-                                  onClick={() =>
-                                    handleCopyCode(m.memberId, meta.plainVerificationCode)
-                                  }
-                                  title="نسخ رمز التفعيل"
+                                  onClick={() => handleCopyCode(m.memberId, pendingTempPassword)}
+                                  title="نسخ كلمة المرور المؤقتة"
                                   className="inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 px-1.5 py-0.5 text-[11px] font-mono font-bold text-slate-800 cursor-pointer"
                                 >
                                   <span className="text-[10px] font-sans font-normal text-slate-500">
-                                    {meta.verificationMode === 'phone_last4' ? 'آخر 4:' : 'الكود:'}
+                                    مؤقتة:
                                   </span>
-                                  <span dir="ltr">{meta.plainVerificationCode}</span>
+                                  <span dir="ltr">{pendingTempPassword}</span>
                                   {copiedCodeMemberId === m.memberId ? (
                                     <Check className="h-3 w-3 text-emerald-600" />
                                   ) : (
@@ -676,8 +765,6 @@ export function AdminPanelView({
                                 </button>
                               )}
                             </div>
-                          ) : acctStatus === 'suspended' ? (
-                            <span className="text-[11px] font-bold text-rose-700">موقوف مؤقتاً</span>
                           ) : (
                             <span className="text-[11px] font-semibold text-emerald-700">نشط</span>
                           )}
@@ -688,9 +775,19 @@ export function AdminPanelView({
                               <Lock className="h-3 w-3" /> معتمد
                             </span>
                           ) : m.signatureStatus === 'pending_approval' ? (
-                            <span className="inline-flex items-center gap-1 text-amber-700 font-semibold">
-                              <Clock className="h-3 w-3" /> بانتظار الاعتماد
-                            </span>
+                            isFullAdmin ? (
+                              <button
+                                type="button"
+                                onClick={() => setTab('requests')}
+                                className="inline-flex items-center gap-1 text-amber-700 hover:text-amber-900 font-semibold underline cursor-pointer"
+                              >
+                                <Clock className="h-3 w-3" /> بانتظار الاعتماد (اعتماد الآن)
+                              </button>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 text-amber-700 font-semibold">
+                                <Clock className="h-3 w-3" /> بانتظار الاعتماد
+                              </span>
+                            )
                           ) : (
                             <span className="text-slate-400">غير مسجل</span>
                           )}
@@ -703,9 +800,9 @@ export function AdminPanelView({
                               className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-800 cursor-pointer"
                             >
                               <MessageSquare className="h-3.5 w-3.5" />
-                              <span>دعوة واتساب</span>
+                              <span>إرسال واتساب</span>
                             </button>
-                            {!isSelf && (
+                            {isFullAdmin && !isSelf && (
                               <button
                                 type="button"
                                 onClick={() => onToggleMemberSuspended(m)}
@@ -741,7 +838,7 @@ export function AdminPanelView({
       )}
 
       {/* TAB 3: Departments */}
-      {tab === 'departments' && (
+      {isFullAdmin && tab === 'departments' && (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           <form
             onSubmit={handleCreateDepartment}
@@ -819,7 +916,7 @@ export function AdminPanelView({
       )}
 
       {/* TAB 4: Official Corporate Stamps & RBAC */}
-      {tab === 'stamps' && (
+      {isFullAdmin && tab === 'stamps' && (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           <form
             onSubmit={handleCreateStamp}

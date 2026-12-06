@@ -1,13 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Menu } from 'lucide-react';
+import { CheckCircle2, Menu } from 'lucide-react';
 import {
-  createUserWithEmailAndPassword,
+  EmailAuthProvider,
   onAuthStateChanged,
+  reauthenticateWithCredential,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
-  updateProfile,
+  updatePassword,
 } from 'firebase/auth';
 import { auth, googleProvider, testConnection, ORG_ID } from './firebase';
 import type {
@@ -17,9 +18,7 @@ import type {
   DocumentPage,
   DocumentSourceType,
   Envelope,
-  InviteVerificationMode,
   MemberAdminInviteMeta,
-  MemberInvitation,
   OfficialStamp,
   SignatureChangeRequest,
   SignatureField,
@@ -38,7 +37,6 @@ import {
   INITIAL_DEPARTMENTS,
   INITIAL_DIRECTORY,
   INITIAL_ENVELOPES,
-  INITIAL_INVITATIONS,
   INITIAL_SIGNATURE_REQUESTS,
   INITIAL_STAMPS,
   INITIAL_TEMPLATES,
@@ -49,26 +47,23 @@ import {
   buildTabularDefaultFields,
   buildTemplatePage,
   buildVerificationRecord,
+  canUserManageMembers,
   clampFieldGeometry,
-  extractPhoneLast4,
-  generateActivationCode,
-  generateInviteToken,
+  generateTemporaryPassword,
   generateVerificationCode,
   getSignerColor,
-  hashInviteVerificationCode,
   syncSignerTurnStatuses,
 } from './utils/workflow';
 import { exportSignedEnvelopePdf } from './utils/documentRender';
 import {
-  acceptMemberInvitationCloud,
   bootstrapSignedInUser,
-  createOrRegenerateMemberInviteCloud,
+  completeMandatoryPasswordChangeCloud,
   deleteDepartmentCloud,
   deleteDraftEnvelopeCloud,
   deleteStampCloud,
   deleteWorkflowCloud,
-  fetchInvitationCloud,
   loadEnvelopePagesCloud,
+  provisionDirectMemberAccountCloud,
   reviewSignatureRequestCloud,
   saveDepartmentCloud,
   saveDirectoryMemberCloud,
@@ -94,7 +89,7 @@ import { QrVerifyView } from './components/QrVerifyView';
 import { ProfileSignatureView } from './components/ProfileSignatureView';
 import { AdminPanelView } from './components/AdminPanelView';
 import { WorkflowsView } from './components/WorkflowsView';
-import { InviteOnboardingView } from './components/InviteOnboardingView';
+import { ForcePasswordChangeView } from './components/ForcePasswordChangeView';
 import { MemberInviteWhatsAppModal } from './components/MemberInviteWhatsAppModal';
 
 function mapAuthErrorToArabic(err: unknown): string {
@@ -122,6 +117,9 @@ function mapAuthErrorToArabic(err: unknown): string {
   if (combined.includes('weak-password')) {
     return 'كلمة المرور ضعيفة. يرجى اختيار كلمة مرور من 8 أحرف أو أرقام على الأقل.';
   }
+  if (combined.includes('requires-recent-login')) {
+    return 'انتهت مهلة الجلسة الأمنية. يرجى إدخال كلمة المرور المؤقتة الحالية ثم المحاولة مجدداً.';
+  }
   if (combined.includes('too-many-requests')) {
     return 'تم إيقاف المحاولات مؤقتاً لكثرة الطلبات. يرجى الانتظار بضع دقائق ثم المحاولة مجدداً.';
   }
@@ -141,26 +139,21 @@ export default function App() {
     return params.get('verify');
   });
 
-  // Member hybrid onboarding invitation route (?invite=TOKEN)
-  const [inviteToken, setInviteToken] = useState<string | null>(() => {
-    const params = new URLSearchParams(window.location.search);
-    return params.get('invite');
-  });
-  const [loadedInvite, setLoadedInvite] = useState<MemberInvitation | null>(null);
-  const [loadingInvite, setLoadingInvite] = useState(false);
-
   // Auth state
   const [authReady, setAuthReady] = useState(false);
   const [authMode, setAuthMode] = useState<'none' | 'firebase' | 'demo'>('none');
   const authModeRef = useRef<'none' | 'firebase' | 'demo'>('none');
-  const onboardingInProgressRef = useRef(false);
-  const [workspaceSessionNonce, setWorkspaceSessionNonce] = useState(0);
   const [signingIn, setSigningIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
+  const [demoTempPasswordHint, setDemoTempPasswordHint] = useState<string | undefined>(undefined);
 
   // Navigation & UI state
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
+  const [adminInitialTab, setAdminInitialTab] = useState<
+    'requests' | 'members' | 'departments' | 'stamps'
+  >('members');
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [activeEnvelopeId, setActiveEnvelopeId] = useState<string>(INITIAL_ENVELOPES[0]?.id || '');
   const [studioInitialMode, setStudioInitialMode] = useState<'prepare' | 'sign'>('prepare');
@@ -171,13 +164,11 @@ export default function App() {
     signerId?: string | null;
   } | null>(null);
   const [inviteModalMemberId, setInviteModalMemberId] = useState<string | null>(null);
-  const [regeneratingInvite, setRegeneratingInvite] = useState(false);
   const [exportingPdf, setExportingPdf] = useState(false);
 
   // Workspace Data State
   const [departments, setDepartments] = useState<Department[]>(INITIAL_DEPARTMENTS);
   const [directory, setDirectory] = useState<DirectoryMember[]>(INITIAL_DIRECTORY);
-  const [invitations, setInvitations] = useState<MemberInvitation[]>(INITIAL_INVITATIONS);
   const [adminInviteMeta, setAdminInviteMeta] = useState<MemberAdminInviteMeta[]>(
     INITIAL_ADMIN_INVITE_META
   );
@@ -203,6 +194,13 @@ export default function App() {
     authModeRef.current = authMode;
   }, [authMode]);
 
+  const showToast = (msg: string) => {
+    setToastMessage(msg);
+    setTimeout(() => {
+      setToastMessage((curr) => (curr === msg ? null : curr));
+    }, 5000);
+  };
+
   // Check WhatsApp server status & test Firestore connectivity once
   useEffect(() => {
     testConnection().catch(() => {});
@@ -216,47 +214,11 @@ export default function App() {
       .catch(() => {});
   }, []);
 
-  // Load invitation document whenever ?invite=TOKEN is active
-  useEffect(() => {
-    if (!inviteToken) {
-      setLoadedInvite(null);
-      setLoadingInvite(false);
-      return;
-    }
-
-    const localMatch = invitations.find((inv) => inv.token === inviteToken);
-    if (localMatch) {
-      setLoadedInvite(localMatch);
-      setLoadingInvite(false);
-      return;
-    }
-
-    let cancelled = false;
-    setLoadingInvite(true);
-    fetchInvitationCloud(inviteToken)
-      .then((cloudInvite) => {
-        if (!cancelled) {
-          setLoadedInvite(cloudInvite);
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingInvite(false);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [inviteToken, invitations]);
-
   // Listen to Firebase Auth state
   useEffect(() => {
     let workspaceUnsub: (() => void) | null = null;
 
     const unsubAuth = onAuthStateChanged(auth, async (fbUser) => {
-      if (onboardingInProgressRef.current) {
-        return;
-      }
-
       if (workspaceUnsub) {
         workspaceUnsub();
         workspaceUnsub = null;
@@ -318,8 +280,18 @@ export default function App() {
           onAdminInviteMeta: (items) => setAdminInviteMeta(items),
         });
       } catch (err) {
-        console.error('Auth bootstrap failed:', err);
-        setAuthError('تعذر تحميل ملفك من قاعدة البيانات السحابية. يرجى المحاولة مجدداً.');
+        const msg = err instanceof Error ? err.message : '';
+        if (msg === 'UNAUTHORIZED_UNREGISTERED_ACCOUNT') {
+          await signOut(auth).catch(() => {});
+          setAuthMode('none');
+          setCurrentUser(null);
+          setAuthError(
+            'عذراً، هذا الحساب غير مسجّل في منصة وثّق. إنشاء الحسابات مقتصر على مدير النظام أو من يمنحه صلاحية إضافة الأعضاء فقط.'
+          );
+        } else {
+          console.error('Auth bootstrap failed:', err);
+          setAuthError('تعذر تحميل ملفك من قاعدة البيانات السحابية. يرجى المحاولة مجدداً.');
+        }
       } finally {
         setAuthReady(true);
       }
@@ -329,7 +301,7 @@ export default function App() {
       unsubAuth();
       if (workspaceUnsub) workspaceUnsub();
     };
-  }, [workspaceSessionNonce]);
+  }, []);
 
   // Load pages subcollection lazily for the active cloud envelope (supports Desktop & Mobile)
   const resolvedActiveEnvelope = useMemo(
@@ -381,20 +353,6 @@ export default function App() {
     };
   }, [authMode, resolvedActiveEnvelope?.id, resolvedActiveEnvelope?.pages.length, templates]);
 
-  const clearInviteUrlParam = () => {
-    setInviteToken(null);
-    const url = new URL(window.location.href);
-    url.searchParams.delete('invite');
-    window.history.replaceState({}, '', url.toString());
-  };
-
-  const openInviteScreen = (token: string) => {
-    setInviteModalMemberId(null);
-    setInviteToken(token);
-    const url = new URL(window.location.href);
-    url.searchParams.set('invite', token);
-    window.history.replaceState({}, '', url.toString());
-  };
 
   const handleGoogleSignIn = async () => {
     setSigningIn(true);
@@ -432,9 +390,9 @@ export default function App() {
   const handleEnterDemoMode = (role: 'admin' | 'supervisor' | 'employee') => {
     setAuthMode('demo');
     setAuthError(null);
+    setToastMessage(null);
     setDepartments(INITIAL_DEPARTMENTS);
     setDirectory(INITIAL_DIRECTORY);
-    setInvitations(INITIAL_INVITATIONS);
     setAdminInviteMeta(INITIAL_ADMIN_INVITE_META);
     setStamps(INITIAL_STAMPS);
     setSignatureRequests(INITIAL_SIGNATURE_REQUESTS);
@@ -475,16 +433,20 @@ export default function App() {
     if (authMode !== 'demo' || !currentUser) return;
     if (currentUser.role === 'admin') {
       const supDir = directory.find((m) => m.memberId === 'mem-faisal');
-      setCurrentUser({
+      const nextSup: UserProfile = {
         ...INITIAL_DEMO_SUPERVISOR_USER,
+        canManageMembers: supDir ? Boolean(supDir.canManageMembers) : true,
         signatureStatus: supDir?.signatureStatus || 'approved',
         approvedSignatureUrl:
           supDir?.approvedSignatureUrl || INITIAL_DEMO_SUPERVISOR_USER.approvedSignatureUrl,
-      });
-      if (activeTab === 'admin') setActiveTab('dashboard');
+      };
+      setCurrentUser(nextSup);
+      if (activeTab === 'admin' && !canUserManageMembers(nextSup)) {
+        setActiveTab('dashboard');
+      }
     } else if (currentUser.role === 'supervisor') {
       const empDir = directory.find((m) => m.memberId === 'mem-turki');
-      setCurrentUser({
+      const nextEmp: UserProfile = {
         uid: 'mem-turki',
         orgId: ORG_ID,
         name: empDir?.name || 'تركي الشمري',
@@ -495,6 +457,7 @@ export default function App() {
         departmentId: empDir?.departmentId || 'dept-proc',
         departmentName: empDir?.departmentName || 'إدارة المشتريات',
         role: 'employee',
+        canManageMembers: Boolean(empDir?.canManageMembers),
         accountStatus: 'active',
         signatureStatus: empDir?.signatureStatus || 'pending_approval',
         approvedSignatureUrl: empDir?.approvedSignatureUrl,
@@ -505,8 +468,11 @@ export default function App() {
         delegationEnd: empDir?.delegationEnd,
         createdAt: '2026-11-25T08:00:00.000Z',
         updatedAt: new Date().toISOString(),
-      });
-      if (activeTab === 'admin') setActiveTab('dashboard');
+      };
+      setCurrentUser(nextEmp);
+      if (activeTab === 'admin' && !canUserManageMembers(nextEmp)) {
+        setActiveTab('dashboard');
+      }
     } else {
       const admDir = directory.find((m) => m.memberId === 'mem-admin');
       setCurrentUser({
@@ -523,177 +489,63 @@ export default function App() {
     }
     setAuthMode('none');
     setCurrentUser(null);
+    setDemoTempPasswordHint(undefined);
+    setToastMessage(null);
     setActiveTab('dashboard');
   };
 
-  // Complete Onboarding (supports both Demo invites and real Firebase Cloud invites)
-  const isLocalDemoInvite = Boolean(
-    loadedInvite && invitations.some((i) => i.token === loadedInvite.token) && authMode !== 'firebase'
-  );
-
-  const finalizeDemoInviteOnboarding = (
-    invite: MemberInvitation,
-    payload: {
-      email: string;
-      name: string;
-      phone: string;
-      employeeNumber: string;
-      proposedSignatureUrl: string;
-      declarationAcceptedAt: string;
-    }
+  // Mandatory first-login password change handler
+  const handleCompleteMandatoryPasswordChange = async (
+    newPassword: string,
+    currentPassword?: string
   ) => {
-    const now = new Date().toISOString();
-    const uid = `user-${invite.memberId}`;
-    const newReq: SignatureChangeRequest = {
-      id: `sigreq-${Date.now()}`,
-      orgId: ORG_ID,
-      userId: uid,
-      userName: payload.name,
-      departmentName: invite.departmentName,
-      requestType: 'initial',
-      proposedSignatureUrl: payload.proposedSignatureUrl,
-      reason: 'اعتماد التوقيع الثابت عند تفعيل العضوية',
-      status: 'pending',
-      createdAt: now,
-      updatedAt: now,
-    };
+    if (!currentUser) return;
+    const nowIso = new Date().toISOString();
 
-    setInvitations((prev) =>
-      prev.map((inv) =>
-        inv.token === invite.token ? { ...inv, status: 'accepted', usedByUid: uid, updatedAt: now } : inv
-      )
-    );
-    setAdminInviteMeta((prev) =>
-      prev.map((m) =>
-        m.memberId === invite.memberId
-          ? { ...m, status: 'accepted', email: payload.email, phone: payload.phone, updatedAt: now }
-          : m
-      )
-    );
-    setDirectory((prev) =>
-      prev.map((m) =>
-        m.memberId === invite.memberId
-          ? {
-              ...m,
-              uid,
-              name: payload.name,
-              employeeNumber: payload.employeeNumber,
-              phone: payload.phone,
-              accountStatus: 'active',
-              signatureStatus: 'pending_approval',
-              updatedAt: now,
-            }
-          : m
-      )
-    );
-    setSignatureRequests((prev) => [newReq, ...prev]);
-
-    const activatedProfile: UserProfile = {
-      uid,
-      orgId: ORG_ID,
-      name: payload.name,
-      email: payload.email,
-      phone: payload.phone,
-      roleTitle: invite.roleTitle || 'موظف',
-      employeeNumber: payload.employeeNumber,
-      departmentId: invite.departmentId,
-      departmentName: invite.departmentName,
-      role: invite.role,
-      accountStatus: 'active',
-      inviteToken: invite.token,
-      signatureDeclarationAcceptedAt: payload.declarationAcceptedAt,
-      signatureStatus: 'pending_approval',
-      pendingSignatureUrl: payload.proposedSignatureUrl,
-      delegationActive: false,
-      createdAt: now,
-      updatedAt: now,
-    };
-
-    setAuthMode('demo');
-    setCurrentUser(activatedProfile);
-    clearInviteUrlParam();
-    setActiveTab('profile');
-  };
-
-  const handleCompleteEmailOnboarding = async (payload: {
-    email: string;
-    password: string;
-    name: string;
-    phone: string;
-    employeeNumber: string;
-    proposedSignatureUrl: string;
-    declarationAcceptedAt: string;
-  }) => {
-    if (!loadedInvite) throw new Error('رابط الدعوة غير متوفر.');
-
-    if (isLocalDemoInvite) {
-      finalizeDemoInviteOnboarding(loadedInvite, payload);
-      return;
+    if (authMode === 'firebase') {
+      const fbUser = auth.currentUser;
+      if (!fbUser) {
+        throw new Error('انتهت جلسة تسجيل الدخول. يرجى تسجيل الدخول مرة أخرى.');
+      }
+      if (currentPassword && fbUser.email) {
+        const credential = EmailAuthProvider.credential(fbUser.email, currentPassword);
+        await reauthenticateWithCredential(fbUser, credential);
+      }
+      await updatePassword(fbUser, newPassword);
+      await completeMandatoryPasswordChangeCloud(currentUser);
+      setCurrentUser((prev) =>
+        prev
+          ? { ...prev, mustChangePassword: false, passwordChangedAt: nowIso, updatedAt: nowIso }
+          : prev
+      );
+    } else {
+      setCurrentUser((prev) =>
+        prev
+          ? { ...prev, mustChangePassword: false, passwordChangedAt: nowIso, updatedAt: nowIso }
+          : prev
+      );
+      setDirectory((prev) =>
+        prev.map((m) =>
+          m.memberId === currentUser.uid || m.uid === currentUser.uid
+            ? { ...m, mustChangePassword: false, updatedAt: nowIso }
+            : m
+        )
+      );
+      setAdminInviteMeta((prev) =>
+        prev.map((meta) =>
+          meta.memberId === currentUser.uid
+            ? { ...meta, status: 'accepted', tempPassword: undefined, updatedAt: nowIso }
+            : meta
+        )
+      );
+      setDemoTempPasswordHint(undefined);
     }
 
-    onboardingInProgressRef.current = true;
-    try {
-      const cred = await createUserWithEmailAndPassword(auth, payload.email, payload.password);
-      await updateProfile(cred.user, { displayName: payload.name }).catch(() => {});
-      const profile = await acceptMemberInvitationCloud({
-        fbUser: cred.user,
-        invite: loadedInvite,
-        name: payload.name,
-        phone: payload.phone,
-        employeeNumber: payload.employeeNumber,
-        proposedSignatureUrl: payload.proposedSignatureUrl,
-        declarationAcceptedAt: payload.declarationAcceptedAt,
-      });
-      setCurrentUser(profile);
-      setAuthMode('firebase');
-      clearInviteUrlParam();
+    if (currentUser.signatureStatus === 'unregistered') {
       setActiveTab('profile');
-    } catch (err) {
-      throw new Error(mapAuthErrorToArabic(err));
-    } finally {
-      onboardingInProgressRef.current = false;
-      setWorkspaceSessionNonce((n) => n + 1);
-    }
-  };
-
-  const handleCompleteGoogleOnboarding = async (payload: {
-    name: string;
-    phone: string;
-    employeeNumber: string;
-    proposedSignatureUrl: string;
-    declarationAcceptedAt: string;
-  }) => {
-    if (!loadedInvite) throw new Error('رابط الدعوة غير متوفر.');
-
-    if (isLocalDemoInvite) {
-      finalizeDemoInviteOnboarding(loadedInvite, {
-        ...payload,
-        email: `${loadedInvite.memberId}@gmail.com`,
-      });
-      return;
-    }
-
-    onboardingInProgressRef.current = true;
-    try {
-      const cred = await signInWithPopup(auth, googleProvider);
-      const profile = await acceptMemberInvitationCloud({
-        fbUser: cred.user,
-        invite: loadedInvite,
-        name: payload.name,
-        phone: payload.phone,
-        employeeNumber: payload.employeeNumber,
-        proposedSignatureUrl: payload.proposedSignatureUrl,
-        declarationAcceptedAt: payload.declarationAcceptedAt,
-      });
-      setCurrentUser(profile);
-      setAuthMode('firebase');
-      clearInviteUrlParam();
-      setActiveTab('profile');
-    } catch (err) {
-      throw new Error(mapAuthErrorToArabic(err));
-    } finally {
-      onboardingInProgressRef.current = false;
-      setWorkspaceSessionNonce((n) => n + 1);
+      showToast('تم تغيير كلمة المرور بنجاح. يمكنك الآن إضافة توقيعك الثابت لاعتماده.');
+    } else {
+      showToast('تم تغيير كلمة المرور وتأمين حسابك بنجاح.');
     }
   };
 
@@ -719,26 +571,6 @@ export default function App() {
     );
   }
 
-  // Hybrid Member Onboarding Route (?invite=TOKEN)
-  if (inviteToken) {
-    const matchedAdminMeta = loadedInvite
-      ? adminInviteMeta.find((m) => m.memberId === loadedInvite.memberId)
-      : undefined;
-    return (
-      <InviteOnboardingView
-        token={inviteToken}
-        invite={loadedInvite}
-        loading={loadingInvite}
-        isDemoMode={isLocalDemoInvite}
-        initialEmail={isLocalDemoInvite ? matchedAdminMeta?.email : undefined}
-        initialPhone={isLocalDemoInvite ? matchedAdminMeta?.phone : undefined}
-        onCompleteEmailOnboarding={handleCompleteEmailOnboarding}
-        onCompleteGoogleOnboarding={handleCompleteGoogleOnboarding}
-        onExitToLogin={clearInviteUrlParam}
-      />
-    );
-  }
-
   // Loading auth state
   if (!authReady) {
     return (
@@ -751,17 +583,29 @@ export default function App() {
     );
   }
 
-  // Unauthenticated -> Show LoginView
+  // Unauthenticated -> Show LoginView (Closed Registration: no public signup)
   if (!currentUser || authMode === 'none') {
     return (
       <LoginView
         onGoogleSignIn={handleGoogleSignIn}
         onEmailSignIn={handleEmailSignIn}
         onForgotPassword={handleForgotPassword}
-        onOpenInviteToken={openInviteScreen}
         onEnterDemoMode={handleEnterDemoMode}
         signingIn={signingIn}
         errorMessage={authError}
+      />
+    );
+  }
+
+  // Mandatory First-Login Password Change Gate (blocks all app access until changed)
+  if (currentUser.mustChangePassword) {
+    return (
+      <ForcePasswordChangeView
+        currentUser={currentUser}
+        authMode={authMode}
+        tempPasswordHint={demoTempPasswordHint}
+        onChangePassword={handleCompleteMandatoryPasswordChange}
+        onLogout={handleLogout}
       />
     );
   }
@@ -1232,193 +1076,117 @@ export default function App() {
     );
   };
 
-  const handleCreateInvitedMember = async (payload: {
+  const handleCreateDirectMember = async (payload: {
     name: string;
     roleTitle: string;
+    employeeNumber?: string;
     departmentId: string;
     departmentName: string;
     role: UserRole;
+    canManageMembers?: boolean;
     phone: string;
-    email?: string;
-    verificationMode: InviteVerificationMode;
+    email: string;
   }) => {
+    const isCreatorAdmin = currentUser.role === 'admin';
+    const assignedRole =
+      !isCreatorAdmin && payload.role === 'admin' ? 'manager' : payload.role;
+    const assignedCanManage = isCreatorAdmin ? Boolean(payload.canManageMembers) : false;
+
+    if (authMode === 'firebase') {
+      try {
+        const { member, adminMeta } = await provisionDirectMemberAccountCloud({
+          creator: currentUser,
+          name: payload.name,
+          roleTitle: payload.roleTitle,
+          employeeNumber: payload.employeeNumber,
+          departmentId: payload.departmentId,
+          departmentName: payload.departmentName,
+          role: assignedRole,
+          canManageMembers: assignedCanManage,
+          phone: payload.phone,
+          email: payload.email,
+        });
+        setDirectory((prev) => [member, ...prev.filter((m) => m.memberId !== member.memberId)]);
+        setAdminInviteMeta((prev) => [
+          adminMeta,
+          ...prev.filter((m) => m.memberId !== adminMeta.memberId),
+        ]);
+        setInviteModalMemberId(member.memberId);
+        return;
+      } catch (err) {
+        throw new Error(mapAuthErrorToArabic(err));
+      }
+    }
+
+    // Demo mode direct provisioning with random 8-char temporary password
     const now = new Date().toISOString();
+    const newId = `mem-${Date.now()}`;
+    const tempPassword = generateTemporaryPassword(8);
+    const cleanEmail = payload.email.trim().toLowerCase();
+
     const newMember: DirectoryMember = {
-      memberId: `mem-${Date.now()}`,
+      memberId: newId,
+      uid: newId,
       orgId: ORG_ID,
       name: payload.name,
       roleTitle: payload.roleTitle,
+      employeeNumber: payload.employeeNumber,
       departmentId: payload.departmentId,
       departmentName: payload.departmentName,
-      role: payload.role,
-      accountStatus: 'invited',
+      role: assignedRole,
+      canManageMembers: assignedCanManage,
+      accountStatus: 'active',
+      mustChangePassword: true,
       signatureStatus: 'unregistered',
       phone: payload.phone,
-      updatedAt: now,
-    };
-
-    if (authMode === 'firebase') {
-      const { adminMeta } = await createOrRegenerateMemberInviteCloud({
-        member: newMember,
-        isNewMember: true,
-        phone: payload.phone,
-        email: payload.email,
-        verificationMode: payload.verificationMode,
-        adminUid: currentUser.uid,
-      });
-      setAdminInviteMeta((prev) => [
-        adminMeta,
-        ...prev.filter((m) => m.memberId !== adminMeta.memberId),
-      ]);
-      setInviteModalMemberId(newMember.memberId);
-      return;
-    }
-
-    // Demo mode local invite generation using identical SHA-256 pipeline
-    const token = generateInviteToken();
-    const plainCode =
-      payload.verificationMode === 'phone_last4'
-        ? extractPhoneLast4(payload.phone)
-        : generateActivationCode(4);
-    if (plainCode.length < 4) {
-      throw new Error('رقم الجوال يجب أن يحتوي على 4 أرقام على الأقل لاستخدام التحقق بآخر 4 أرقام.');
-    }
-    const verificationHash = await hashInviteVerificationCode(token, plainCode);
-    const expiresAt = new Date(Date.now() + 72 * 3600 * 1000).toISOString();
-
-    const newInvite: MemberInvitation = {
-      token,
-      orgId: ORG_ID,
-      memberId: newMember.memberId,
-      memberName: newMember.name,
-      roleTitle: newMember.roleTitle,
-      departmentId: newMember.departmentId,
-      departmentName: newMember.departmentName,
-      role: newMember.role,
-      verificationMode: payload.verificationMode,
-      verificationHash,
-      status: 'pending',
-      expiresAt,
-      createdByUid: currentUser.uid,
-      createdAt: now,
+      email: cleanEmail,
       updatedAt: now,
     };
     const newAdminMeta: MemberAdminInviteMeta = {
-      memberId: newMember.memberId,
+      memberId: newId,
       orgId: ORG_ID,
       phone: payload.phone,
-      email: payload.email,
-      inviteToken: token,
-      verificationMode: payload.verificationMode,
-      plainVerificationCode: plainCode,
-      expiresAt,
+      email: cleanEmail,
+      tempPassword,
       status: 'pending',
       updatedAt: now,
     };
 
     setDirectory((prev) => [newMember, ...prev]);
-    setInvitations((prev) => [newInvite, ...prev]);
     setAdminInviteMeta((prev) => [newAdminMeta, ...prev]);
-    setInviteModalMemberId(newMember.memberId);
+    setInviteModalMemberId(newId);
   };
 
-  const handleRegenerateMemberInvite = async (
-    member: DirectoryMember,
-    mode: InviteVerificationMode,
-    phone: string,
-    email?: string
-  ) => {
-    setRegeneratingInvite(true);
-    try {
-      const existingMeta = adminInviteMeta.find((m) => m.memberId === member.memberId);
-      if (authMode === 'firebase') {
-        const { adminMeta } = await createOrRegenerateMemberInviteCloud({
-          member,
-          isNewMember: false,
-          phone,
-          email,
-          verificationMode: mode,
-          adminUid: currentUser.uid,
-          previousInviteToken: existingMeta?.inviteToken,
-        });
-        setAdminInviteMeta((prev) => [
-          adminMeta,
-          ...prev.filter((m) => m.memberId !== adminMeta.memberId),
-        ]);
-        return;
-      }
-
-      const token = generateInviteToken();
-      const plainCode =
-        mode === 'phone_last4' ? extractPhoneLast4(phone) : generateActivationCode(4);
-      if (plainCode.length < 4) {
-        throw new Error('رقم الجوال يجب أن يحتوي على 4 أرقام على الأقل لاستخدام التحقق بآخر 4 أرقام.');
-      }
-      const verificationHash = await hashInviteVerificationCode(token, plainCode);
-      const now = new Date().toISOString();
-      const expiresAt = new Date(Date.now() + 72 * 3600 * 1000).toISOString();
-
-      const newInvite: MemberInvitation = {
-        token,
-        orgId: ORG_ID,
-        memberId: member.memberId,
-        memberName: member.name,
-        roleTitle: member.roleTitle,
-        departmentId: member.departmentId,
-        departmentName: member.departmentName,
-        role: member.role === 'admin' ? 'manager' : member.role,
-        verificationMode: mode,
-        verificationHash,
-        status: 'pending',
-        expiresAt,
-        createdByUid: currentUser.uid,
-        createdAt: now,
-        updatedAt: now,
-      };
-      const newMeta: MemberAdminInviteMeta = {
-        memberId: member.memberId,
-        orgId: ORG_ID,
-        phone,
-        email,
-        inviteToken: token,
-        verificationMode: mode,
-        plainVerificationCode: plainCode,
-        expiresAt,
-        status: 'pending',
-        updatedAt: now,
-      };
-
-      setInvitations((prev) => [
-        newInvite,
-        ...prev.map((inv) =>
-          inv.token === existingMeta?.inviteToken
-            ? { ...inv, status: 'revoked' as const, updatedAt: now }
-            : inv
-        ),
-      ]);
-      setAdminInviteMeta((prev) => [
-        newMeta,
-        ...prev.filter((m) => m.memberId !== member.memberId),
-      ]);
-      setDirectory((prev) =>
-        prev.map((m) =>
-          m.memberId === member.memberId
-            ? { ...m, phone, accountStatus: m.uid ? m.accountStatus : 'invited', updatedAt: now }
-            : m
-        )
-      );
-    } finally {
-      setRegeneratingInvite(false);
-    }
+  const handlePreviewFirstLoginDemo = (member: DirectoryMember, tempPassword?: string) => {
+    if (authMode !== 'demo') return;
+    const meta = adminInviteMeta.find((m) => m.memberId === member.memberId);
+    const now = new Date().toISOString();
+    setInviteModalMemberId(null);
+    setDemoTempPasswordHint(tempPassword || meta?.tempPassword);
+    setCurrentUser({
+      uid: member.uid || member.memberId,
+      orgId: ORG_ID,
+      name: member.name,
+      email: meta?.email || member.email || `${member.memberId}@afaq-corp.sa`,
+      phone: meta?.phone || member.phone,
+      roleTitle: member.roleTitle,
+      employeeNumber: member.employeeNumber,
+      departmentId: member.departmentId,
+      departmentName: member.departmentName,
+      role: member.role,
+      canManageMembers: Boolean(member.canManageMembers),
+      accountStatus: 'active',
+      mustChangePassword: true,
+      signatureStatus: member.signatureStatus || 'unregistered',
+      approvedSignatureUrl: member.approvedSignatureUrl,
+      delegationActive: false,
+      createdAt: now,
+      updatedAt: now,
+    });
   };
 
   const handleToggleMemberSuspended = async (member: DirectoryMember) => {
-    const nextStatus =
-      (member.accountStatus || 'active') === 'suspended'
-        ? member.uid
-          ? 'active'
-          : 'invited'
-        : 'suspended';
+    const nextStatus = (member.accountStatus || 'active') === 'suspended' ? 'active' : 'suspended';
     await handleSaveMember({ ...member, accountStatus: nextStatus }, false);
   };
 
@@ -1572,10 +1340,29 @@ export default function App() {
         </header>
 
         <main className="flex-1">
+          {toastMessage && (
+            <div className="max-w-[1360px] mx-auto px-4 sm:px-6 lg:px-8 pt-4">
+              <div
+                role="status"
+                className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-semibold text-emerald-900 flex items-center gap-2"
+              >
+                <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
+                <span>{toastMessage}</span>
+              </div>
+            </div>
+          )}
+
           {activeTab === 'dashboard' && (
             <DashboardView
               envelopes={envelopes}
               currentUser={currentUser}
+              pendingSignatureCount={
+                signatureRequests.filter((r) => r.status === 'pending').length
+              }
+              onOpenSignatureApprovals={() => {
+                setAdminInitialTab('requests');
+                setActiveTab('admin');
+              }}
               onCreateNew={() => setShowNewModal(true)}
               onOpenStudio={handleOpenStudio}
               onOpenAudit={(env) => setAuditEnvelope(env)}
@@ -1642,10 +1429,12 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'admin' && currentUser.role === 'admin' && (
+          {activeTab === 'admin' && canUserManageMembers(currentUser) && (
             <AdminPanelView
               adminUid={currentUser.uid}
               adminName={currentUser.name}
+              isFullAdmin={currentUser.role === 'admin'}
+              initialTab={adminInitialTab}
               departments={departments}
               directory={directory}
               adminInviteMeta={adminInviteMeta}
@@ -1655,7 +1444,7 @@ export default function App() {
               onSaveDepartment={handleSaveDepartment}
               onDeleteDepartment={handleDeleteDepartment}
               onSaveMember={handleSaveMember}
-              onCreateInvitedMember={handleCreateInvitedMember}
+              onCreateDirectMember={handleCreateDirectMember}
               onOpenMemberInviteModal={(m) => setInviteModalMemberId(m.memberId)}
               onToggleMemberSuspended={handleToggleMemberSuspended}
               onSaveStamp={handleSaveStamp}
@@ -1693,10 +1482,10 @@ export default function App() {
         isOpen={Boolean(inviteModalMember)}
         member={inviteModalMember}
         adminMeta={inviteModalAdminMeta}
-        regenerating={regeneratingInvite}
+        authMode={authMode}
         onClose={() => setInviteModalMemberId(null)}
-        onRegenerateInvite={handleRegenerateMemberInvite}
-        onPreviewInvite={openInviteScreen}
+        onSendPasswordResetEmail={handleForgotPassword}
+        onPreviewFirstLogin={handlePreviewFirstLoginDemo}
       />
     </div>
   );

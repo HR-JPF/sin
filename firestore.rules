@@ -43,6 +43,15 @@ service cloud.firestore {
       );
     }
 
+    function canManageMembers() {
+      return isAdmin() || (
+        isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.canManageMembers == true &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.accountStatus == 'active'
+      );
+    }
+
     function isOrgResource(data) {
       return data.orgId is string && data.orgId == 'afaq-corp';
     }
@@ -62,7 +71,8 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'uid', 'orgId', 'name', 'email', 'phone', 'roleTitle', 'employeeNumber',
-          'departmentId', 'departmentName', 'role', 'accountStatus',
+          'departmentId', 'departmentName', 'role', 'canManageMembers', 'accountStatus',
+          'mustChangePassword', 'passwordChangedAt',
           'inviteToken', 'signatureDeclarationAcceptedAt', 'signatureStatus',
           'approvedSignatureUrl', 'pendingSignatureUrl',
           'delegationActive', 'delegateUid', 'delegateName',
@@ -78,7 +88,10 @@ service cloud.firestore {
         (!('departmentId' in data) || (data.departmentId is string && data.departmentId.size() <= 128)) &&
         (!('departmentName' in data) || (data.departmentName is string && data.departmentName.size() <= 120)) &&
         isValidRole(data.role) &&
+        (!('canManageMembers' in data) || data.canManageMembers is bool) &&
         (!('accountStatus' in data) || isValidAccountStatus(data.accountStatus)) &&
+        (!('mustChangePassword' in data) || data.mustChangePassword is bool) &&
+        (!('passwordChangedAt' in data) || (data.passwordChangedAt is string && data.passwordChangedAt.size() <= 40)) &&
         (!('inviteToken' in data) || (data.inviteToken is string && data.inviteToken.size() <= 128)) &&
         (!('signatureDeclarationAcceptedAt' in data) || (data.signatureDeclarationAcceptedAt is string && data.signatureDeclarationAcceptedAt.size() <= 40)) &&
         data.signatureStatus in ['unregistered', 'pending_approval', 'approved'] &&
@@ -99,7 +112,8 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'memberId', 'orgId', 'uid', 'name', 'roleTitle', 'employeeNumber',
-          'departmentId', 'departmentName', 'role', 'accountStatus', 'signatureStatus',
+          'departmentId', 'departmentName', 'role', 'canManageMembers',
+          'accountStatus', 'mustChangePassword', 'signatureStatus',
           'approvedSignatureUrl', 'delegationActive', 'delegateMemberId',
           'delegateName', 'delegationStart', 'delegationEnd', 'updatedAt'
         ]) &&
@@ -112,7 +126,9 @@ service cloud.firestore {
         data.departmentId is string && data.departmentId.size() <= 128 &&
         data.departmentName is string && data.departmentName.size() <= 120 &&
         isValidRole(data.role) &&
+        (!('canManageMembers' in data) || data.canManageMembers is bool) &&
         (!('accountStatus' in data) || isValidAccountStatus(data.accountStatus)) &&
+        (!('mustChangePassword' in data) || data.mustChangePassword is bool) &&
         data.signatureStatus in ['unregistered', 'pending_approval', 'approved'] &&
         (!('approvedSignatureUrl' in data) || (data.approvedSignatureUrl is string && data.approvedSignatureUrl.size() <= 120000)) &&
         (!('delegationActive' in data) || data.delegationActive is bool) &&
@@ -154,21 +170,21 @@ service cloud.firestore {
 
     function isValidMemberAdminInviteMeta(data) {
       return data.keys().hasAll([
-          'memberId', 'orgId', 'inviteToken', 'verificationMode',
-          'plainVerificationCode', 'expiresAt', 'status', 'updatedAt'
+          'memberId', 'orgId', 'status', 'updatedAt'
         ]) &&
         data.keys().hasOnly([
-          'memberId', 'orgId', 'phone', 'email', 'inviteToken',
+          'memberId', 'orgId', 'phone', 'email', 'tempPassword', 'inviteToken',
           'verificationMode', 'plainVerificationCode', 'expiresAt', 'status', 'updatedAt'
         ]) &&
         isValidId(data.memberId) &&
         isOrgResource(data) &&
         (!('phone' in data) || (data.phone is string && data.phone.size() <= 32)) &&
         (!('email' in data) || (data.email is string && data.email.size() <= 160)) &&
-        isValidId(data.inviteToken) &&
-        data.verificationMode in ['random_code', 'phone_last4'] &&
-        data.plainVerificationCode is string && data.plainVerificationCode.size() >= 4 && data.plainVerificationCode.size() <= 16 &&
-        data.expiresAt is string && data.expiresAt.size() >= 10 && data.expiresAt.size() <= 40 &&
+        (!('tempPassword' in data) || (data.tempPassword is string && data.tempPassword.size() <= 64)) &&
+        (!('inviteToken' in data) || isValidId(data.inviteToken)) &&
+        (!('verificationMode' in data) || data.verificationMode in ['random_code', 'phone_last4']) &&
+        (!('plainVerificationCode' in data) || (data.plainVerificationCode is string && data.plainVerificationCode.size() <= 16)) &&
+        (!('expiresAt' in data) || (data.expiresAt is string && data.expiresAt.size() <= 40)) &&
         data.status in ['pending', 'accepted', 'revoked'] &&
         data.updatedAt is timestamp;
     }
@@ -363,40 +379,6 @@ service cloud.firestore {
         data.timestamp is timestamp;
     }
 
-    // Helper: validates atomic invite redemption during user profile creation
-    function isValidAtomicInviteCreate(data) {
-      return 'inviteToken' in data &&
-        isValidId(data.inviteToken) &&
-        exists(/databases/$(database)/documents/invitations/$(data.inviteToken)) &&
-        get(/databases/$(database)/documents/invitations/$(data.inviteToken)).data.status == 'pending' &&
-        getAfter(/databases/$(database)/documents/invitations/$(data.inviteToken)).data.status == 'accepted' &&
-        getAfter(/databases/$(database)/documents/invitations/$(data.inviteToken)).data.usedByUid == request.auth.uid &&
-        data.role == get(/databases/$(database)/documents/invitations/$(data.inviteToken)).data.role &&
-        data.role != 'admin' &&
-        data.departmentId == get(/databases/$(database)/documents/invitations/$(data.inviteToken)).data.departmentId &&
-        data.signatureStatus in ['unregistered', 'pending_approval'] &&
-        !('approvedSignatureUrl' in data);
-    }
-
-    // Helper: validates atomic directory claim when invited user completes onboarding
-    function isClaimingInvitedDirectory(memberId) {
-      let userAfter = getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data;
-      return existing().accountStatus == 'invited' &&
-        'inviteToken' in userAfter &&
-        isValidId(userAfter.inviteToken) &&
-        get(/databases/$(database)/documents/invitations/$(userAfter.inviteToken)).data.memberId == memberId &&
-        get(/databases/$(database)/documents/invitations/$(userAfter.inviteToken)).data.status == 'pending' &&
-        getAfter(/databases/$(database)/documents/invitations/$(userAfter.inviteToken)).data.status == 'accepted' &&
-        getAfter(/databases/$(database)/documents/invitations/$(userAfter.inviteToken)).data.usedByUid == request.auth.uid &&
-        incoming().uid == request.auth.uid &&
-        incoming().role == existing().role &&
-        incoming().accountStatus == 'active' &&
-        incoming().signatureStatus in ['unregistered', 'pending_approval'] &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'uid', 'name', 'employeeNumber', 'accountStatus', 'signatureStatus', 'updatedAt'
-        ]);
-    }
-
     // ==================== COLLECTION RULES ====================
 
     // Connection test doc
@@ -416,52 +398,31 @@ service cloud.firestore {
       allow delete: if isValidId(adminUid) && isAdmin() && adminUid != request.auth.uid;
     }
 
-    // Single-use Hashed Member Invitations (Zero PII, single-doc get by secret token only)
+    // Legacy Invitations collection locked to Admin-only (closed self-registration)
     match /invitations/{token} {
-      allow get: if isValidId(token);
+      allow get: if isValidId(token) && isAdmin();
       allow list: if isAdmin() && isOrgResource(resource.data);
-
-      allow create: if isValidId(token) && isAdmin() &&
+      allow create, update: if isValidId(token) && isAdmin() &&
         isValidInvitation(incoming()) &&
         incoming().token == token &&
-        incoming().createdByUid == request.auth.uid &&
-        incoming().status == 'pending' &&
-        incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
-
-      allow update: if isValidId(token) &&
-        isValidInvitation(incoming()) &&
-        incoming().token == existing().token &&
-        incoming().memberId == existing().memberId &&
-        incoming().createdByUid == existing().createdByUid &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time && (
-          isAdmin() || (
-            isSignedIn() &&
-            existing().status == 'pending' &&
-            incoming().status == 'accepted' &&
-            incoming().usedByUid == request.auth.uid &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'usedByUid', 'updatedAt'])
-          )
-        );
-
       allow delete: if isValidId(token) && isAdmin();
     }
 
-    // Admin-Only Member Invite Metadata (PII: phone, email, plaintext 4-char activation code)
+    // Admin / Delegated-Manager Private Member Provisioning Metadata (phone, email, tempPassword)
     match /memberInvitesAdmin/{memberId} {
-      allow get: if isValidId(memberId) && isAdmin();
-      allow list: if isAdmin() && isOrgResource(resource.data);
-      allow create, update: if isValidId(memberId) && isAdmin() &&
+      allow get: if isValidId(memberId) && canManageMembers();
+      allow list: if canManageMembers() && isOrgResource(resource.data);
+      allow create, update: if isValidId(memberId) && canManageMembers() &&
         isValidMemberAdminInviteMeta(incoming()) &&
         incoming().memberId == memberId &&
         incoming().updatedAt == request.time;
       allow delete: if isValidId(memberId) && isAdmin();
     }
 
-    // Private User Profiles (PII isolated to owner or admin)
+    // Private User Profiles (CLOSED REGISTRATION: Only Admin or explicitly delegated member-manager can create)
     match /users/{userId} {
-      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow get: if isValidId(userId) && (isOwner(userId) || canManageMembers());
       allow list: if isAdmin() && isOrgResource(resource.data);
 
       allow create: if isValidId(userId) &&
@@ -470,13 +431,11 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time && (
           isAdmin() || (
-            isOwner(userId) &&
-            incoming().role == 'employee' &&
+            canManageMembers() &&
+            incoming().role != 'admin' &&
+            (!('canManageMembers' in incoming()) || incoming().canManageMembers == false) &&
             incoming().signatureStatus == 'unregistered' &&
             !('approvedSignatureUrl' in incoming())
-          ) || (
-            isOwner(userId) &&
-            isValidAtomicInviteCreate(incoming())
           )
         );
 
@@ -486,6 +445,16 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
           isAdmin() || (
+            // Action 1: Owner completing mandatory first-login password change
+            isOwner(userId) &&
+            existing().mustChangePassword == true &&
+            incoming().mustChangePassword == false &&
+            incoming().role == existing().role &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'mustChangePassword', 'passwordChangedAt', 'updatedAt'
+            ])
+          ) || (
+            // Action 2: Owner updating own safe profile & delegation settings
             isOwner(userId) &&
             incoming().role == existing().role &&
             incoming().diff(existing()).affectedKeys().hasOnly([
@@ -494,6 +463,7 @@ service cloud.firestore {
               'delegationStart', 'delegationEnd', 'updatedAt'
             ])
           ) || (
+            // Action 3: Owner submitting initial/change signature request for Admin approval
             isOwner(userId) &&
             incoming().role == existing().role &&
             (
@@ -510,7 +480,7 @@ service cloud.firestore {
       allow delete: if isValidId(userId) && isAdmin() && userId != request.auth.uid;
     }
 
-    // Shared Organization Staff Directory (Zero private email/phone PII)
+    // Shared Organization Staff Directory (Zero private email/phone PII; closed creation)
     match /directory/{memberId} {
       allow get: if isValidId(memberId) && isSignedIn() && isOrgResource(existing());
       allow list: if isSignedIn() && isOrgResource(resource.data);
@@ -520,9 +490,9 @@ service cloud.firestore {
         incoming().memberId == memberId &&
         incoming().updatedAt == request.time && (
           isAdmin() || (
-            isOwner(memberId) &&
-            incoming().uid == request.auth.uid &&
-            incoming().role == 'employee' &&
+            canManageMembers() &&
+            incoming().role != 'admin' &&
+            (!('canManageMembers' in incoming()) || incoming().canManageMembers == false) &&
             incoming().signatureStatus == 'unregistered' &&
             !('approvedSignatureUrl' in incoming())
           )
@@ -533,6 +503,7 @@ service cloud.firestore {
         incoming().memberId == existing().memberId &&
         incoming().updatedAt == request.time && (
           isAdmin() || (
+            // Action 1: Owner updating own safe profile / delegation fields
             (isOwner(memberId) || (isSignedIn() && 'uid' in existing() && existing().uid == request.auth.uid)) &&
             incoming().role == existing().role &&
             incoming().signatureStatus == existing().signatureStatus &&
@@ -541,8 +512,23 @@ service cloud.firestore {
               'delegateName', 'delegationStart', 'delegationEnd', 'updatedAt'
             ])
           ) || (
-            isSignedIn() &&
-            isClaimingInvitedDirectory(memberId)
+            // Action 2: Owner clearing mustChangePassword flag after first-login password change
+            (isOwner(memberId) || (isSignedIn() && 'uid' in existing() && existing().uid == request.auth.uid)) &&
+            incoming().role == existing().role &&
+            existing().mustChangePassword == true &&
+            incoming().mustChangePassword == false &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'mustChangePassword', 'updatedAt'
+            ])
+          ) || (
+            // Action 3: Owner marking signatureStatus as pending_approval when submitting initial signature
+            (isOwner(memberId) || (isSignedIn() && 'uid' in existing() && existing().uid == request.auth.uid)) &&
+            incoming().role == existing().role &&
+            existing().signatureStatus == 'unregistered' &&
+            incoming().signatureStatus == 'pending_approval' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'signatureStatus', 'updatedAt'
+            ])
           )
         );
 

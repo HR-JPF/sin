@@ -58,7 +58,10 @@ export interface UserProfile {
   departmentId: string;
   departmentName: string;
   role: UserRole;
+  canManageMembers?: boolean;
   accountStatus?: MemberAccountStatus;
+  mustChangePassword?: boolean;
+  passwordChangedAt?: string;
   inviteToken?: string;
   signatureDeclarationAcceptedAt?: string;
   signatureStatus: SignatureApprovalStatus;
@@ -83,7 +86,9 @@ export interface DirectoryMember {
   departmentId: string;
   departmentName: string;
   role: UserRole;
+  canManageMembers?: boolean;
   accountStatus?: MemberAccountStatus;
+  mustChangePassword?: boolean;
   signatureStatus: SignatureApprovalStatus;
   approvedSignatureUrl?: string;
   delegationActive?: boolean;
@@ -120,10 +125,11 @@ export interface MemberAdminInviteMeta {
   orgId: string;
   phone?: string;
   email?: string;
-  inviteToken: string;
-  verificationMode: InviteVerificationMode;
-  plainVerificationCode: string;
-  expiresAt: string;
+  tempPassword?: string;
+  inviteToken?: string;
+  verificationMode?: InviteVerificationMode;
+  plainVerificationCode?: string;
+  expiresAt?: string;
   status: 'pending' | 'accepted' | 'revoked';
   updatedAt: string;
 }

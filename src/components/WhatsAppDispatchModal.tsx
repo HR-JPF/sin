@@ -9,7 +9,7 @@ import {
   X,
 } from 'lucide-react';
 import type { Envelope, Signer, WhatsAppLog, WhatsAppServerStatus } from '../types';
-import { buildWhatsAppNotification } from '../utils/workflow';
+import { buildWhatsAppNotification, getEffectiveAppBaseUrl } from '../utils/workflow';
 
 interface WhatsAppDispatchModalProps {
   envelope: Envelope | null;
@@ -59,7 +59,7 @@ export function WhatsAppDispatchModal({
     if (!envelope || !selectedSigner) return;
     const totalSigners = envelope.signers.filter((s) => s.role === 'signer').length;
     const latestNote = envelope.notes[0]?.content;
-    const signingUrl = `${window.location.origin}/?envelope=${encodeURIComponent(
+    const signingUrl = `${getEffectiveAppBaseUrl()}/?envelope=${encodeURIComponent(
       envelope.id
     )}&signer=${encodeURIComponent(selectedSigner.id)}`;
     const built = buildWhatsAppNotification({
@@ -141,7 +141,7 @@ export function WhatsAppDispatchModal({
           recipientName: selectedSigner.name,
           phone: selectedSigner.phone,
           message: customMessage,
-          signingUrl: `${window.location.origin}/?envelope=${encodeURIComponent(envelope.id)}`,
+          signingUrl: `${getEffectiveAppBaseUrl()}/?envelope=${encodeURIComponent(envelope.id)}`,
           channel,
         }),
       });

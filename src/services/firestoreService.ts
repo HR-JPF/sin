@@ -22,6 +22,7 @@ import {
   OperationType,
   ORG_ID,
   ORG_NAME,
+  provisionAuthUserWithSecondaryApp,
 } from '../firebase';
 import type {
   ApprovalWorkflow,
@@ -52,9 +53,11 @@ import {
 } from '../data/seedData';
 import {
   buildVerificationRecord,
+  canUserManageMembers,
   extractPhoneLast4,
   generateActivationCode,
   generateInviteToken,
+  generateTemporaryPassword,
   hashInviteVerificationCode,
 } from '../utils/workflow';
 
@@ -107,7 +110,10 @@ export async function bootstrapSignedInUser(fbUser: FirebaseUser): Promise<UserP
       departmentId: d.departmentId || 'dept-ops',
       departmentName: d.departmentName || 'العمليات وتقنية المعلومات',
       role: isBootstrapped ? 'admin' : d.role || 'employee',
+      canManageMembers: isBootstrapped ? true : Boolean(d.canManageMembers),
       accountStatus: d.accountStatus || 'active',
+      mustChangePassword: Boolean(d.mustChangePassword),
+      passwordChangedAt: d.passwordChangedAt,
       inviteToken: d.inviteToken,
       signatureDeclarationAcceptedAt: d.signatureDeclarationAcceptedAt,
       signatureStatus: d.signatureStatus || 'unregistered',
@@ -122,18 +128,24 @@ export async function bootstrapSignedInUser(fbUser: FirebaseUser): Promise<UserP
       updatedAt: tsToIso(d.updatedAt),
     };
   } else {
-    const defaultRole = isBootstrapped ? 'admin' : 'employee';
-    const defaultName = fbUser.displayName || (isBootstrapped ? 'مدير النظام' : email.split('@')[0] || 'موظف جديد');
+    // STRICT CLOSED REGISTRATION: Only the bootstrapped system admin can auto-initialize their own account.
+    // Every other account must be provisioned explicitly by Admin or a delegated member manager.
+    if (!isBootstrapped) {
+      throw new Error('UNAUTHORIZED_UNREGISTERED_ACCOUNT');
+    }
+    const defaultName = fbUser.displayName || 'مدير النظام';
     const newProfilePayload = stripUndefined({
       uid,
       orgId: ORG_ID,
       name: defaultName,
       email,
-      roleTitle: isBootstrapped ? 'مدير النظام' : 'موظف',
+      roleTitle: 'مدير النظام',
       departmentId: 'dept-ops',
       departmentName: 'العمليات وتقنية المعلومات',
-      role: defaultRole,
+      role: 'admin',
+      canManageMembers: true,
       accountStatus: 'active',
+      mustChangePassword: false,
       signatureStatus: 'unregistered',
       delegationActive: false,
       createdAt: serverTimestamp(),
@@ -149,11 +161,13 @@ export async function bootstrapSignedInUser(fbUser: FirebaseUser): Promise<UserP
           orgId: ORG_ID,
           uid,
           name: defaultName,
-          roleTitle: isBootstrapped ? 'مدير النظام' : 'موظف',
+          roleTitle: 'مدير النظام',
           departmentId: 'dept-ops',
           departmentName: 'العمليات وتقنية المعلومات',
-          role: defaultRole,
+          role: 'admin',
+          canManageMembers: true,
           accountStatus: 'active',
+          mustChangePassword: false,
           signatureStatus: 'unregistered',
           delegationActive: false,
           updatedAt: serverTimestamp(),
@@ -168,11 +182,13 @@ export async function bootstrapSignedInUser(fbUser: FirebaseUser): Promise<UserP
       orgId: ORG_ID,
       name: defaultName,
       email,
-      roleTitle: isBootstrapped ? 'مدير النظام' : 'موظف',
+      roleTitle: 'مدير النظام',
       departmentId: 'dept-ops',
       departmentName: 'العمليات وتقنية المعلومات',
-      role: defaultRole,
+      role: 'admin',
+      canManageMembers: true,
       accountStatus: 'active',
+      mustChangePassword: false,
       signatureStatus: 'unregistered',
       delegationActive: false,
       createdAt: nowIso,
@@ -544,6 +560,28 @@ export async function submitSignatureRequestCloud(
       signatureStatus: nextStatus,
       updatedAt: serverTimestamp(),
     });
+    if (nextStatus === 'pending_approval') {
+      const dirRef = doc(db, 'directory', user.uid);
+      const dirSnap = await getDoc(dirRef);
+      if (dirSnap.exists() && dirSnap.data()?.signatureStatus === 'unregistered') {
+        await updateDoc(dirRef, {
+          signatureStatus: 'pending_approval',
+          updatedAt: serverTimestamp(),
+        }).catch(() => undefined);
+      } else {
+        const linkedSnap = await getDocs(
+          query(collection(db, 'directory'), where('orgId', '==', ORG_ID), where('uid', '==', user.uid))
+        );
+        for (const d of linkedSnap.docs) {
+          if (d.data()?.signatureStatus === 'unregistered') {
+            await updateDoc(d.ref, {
+              signatureStatus: 'pending_approval',
+              updatedAt: serverTimestamp(),
+            }).catch(() => undefined);
+          }
+        }
+      }
+    }
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, `signatureRequests/${reqId}`);
   }
@@ -736,7 +774,9 @@ export async function saveDirectoryMemberCloud(member: DirectoryMember, isNew: b
       departmentId: member.departmentId,
       departmentName: member.departmentName,
       role: member.role,
+      canManageMembers: Boolean(member.canManageMembers),
       accountStatus: member.accountStatus || 'active',
+      mustChangePassword: member.mustChangePassword,
       signatureStatus: member.signatureStatus,
       approvedSignatureUrl: member.approvedSignatureUrl,
       delegationActive: Boolean(member.delegationActive),
@@ -751,7 +791,7 @@ export async function saveDirectoryMemberCloud(member: DirectoryMember, isNew: b
     } else {
       await updateDoc(ref, payload);
     }
-    // Sync role/department/accountStatus to users doc if linked
+    // Sync role/department/accountStatus/canManageMembers to users doc if linked
     if (member.uid) {
       const userSnap = await getDoc(doc(db, 'users', member.uid));
       if (userSnap.exists()) {
@@ -759,6 +799,7 @@ export async function saveDirectoryMemberCloud(member: DirectoryMember, isNew: b
           doc(db, 'users', member.uid),
           stripUndefined({
             role: member.role,
+            canManageMembers: Boolean(member.canManageMembers),
             roleTitle: member.roleTitle,
             departmentId: member.departmentId,
             departmentName: member.departmentName,
@@ -777,6 +818,183 @@ export async function saveDirectoryMemberCloud(member: DirectoryMember, isNew: b
   } catch (err) {
     handleFirestoreError(err, isNew ? OperationType.CREATE : OperationType.UPDATE, `directory/${member.memberId}`);
   }
+}
+
+/**
+ * Directly provisions a real Firebase Email/Password account using an isolated secondary Firebase App
+ * (so the currently signed-in Admin/delegated manager is never logged out), generates a random
+ * temporary password, writes `/users/{uid}`, `/directory/{uid}`, and `/memberInvitesAdmin/{uid}`
+ * atomically, and enforces `mustChangePassword: true` on first sign-in.
+ */
+export async function provisionDirectMemberAccountCloud(params: {
+  creator: UserProfile;
+  name: string;
+  roleTitle: string;
+  employeeNumber?: string;
+  departmentId: string;
+  departmentName: string;
+  role: DirectoryMember['role'];
+  canManageMembers?: boolean;
+  phone: string;
+  email: string;
+}): Promise<{
+  member: DirectoryMember;
+  adminMeta: MemberAdminInviteMeta;
+  tempPassword: string;
+}> {
+  const email = params.email.trim().toLowerCase();
+  const phone = params.phone.trim();
+  const tempPassword = generateTemporaryPassword(8);
+  const isCreatorAdmin = params.creator.role === 'admin';
+  const assignedRole =
+    !isCreatorAdmin && params.role === 'admin' ? 'manager' : params.role;
+  const assignedCanManage = isCreatorAdmin ? Boolean(params.canManageMembers) : false;
+
+  // Step 1: Create the actual Firebase Auth Email/Password user via secondary app
+  const newUid = await provisionAuthUserWithSecondaryApp(email, tempPassword);
+
+  const nowIso = new Date().toISOString();
+  try {
+    const batch = writeBatch(db);
+
+    batch.set(
+      doc(db, 'users', newUid),
+      stripUndefined({
+        uid: newUid,
+        orgId: ORG_ID,
+        name: params.name.trim(),
+        email,
+        phone,
+        roleTitle: params.roleTitle.trim() || 'موظف',
+        employeeNumber: params.employeeNumber?.trim() || undefined,
+        departmentId: params.departmentId,
+        departmentName: params.departmentName,
+        role: assignedRole,
+        canManageMembers: assignedCanManage,
+        accountStatus: 'active',
+        mustChangePassword: true,
+        signatureStatus: 'unregistered',
+        delegationActive: false,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    batch.set(
+      doc(db, 'directory', newUid),
+      stripUndefined({
+        memberId: newUid,
+        orgId: ORG_ID,
+        uid: newUid,
+        name: params.name.trim(),
+        roleTitle: params.roleTitle.trim() || 'موظف',
+        employeeNumber: params.employeeNumber?.trim() || undefined,
+        departmentId: params.departmentId,
+        departmentName: params.departmentName,
+        role: assignedRole,
+        canManageMembers: assignedCanManage,
+        accountStatus: 'active',
+        mustChangePassword: true,
+        signatureStatus: 'unregistered',
+        delegationActive: false,
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    batch.set(
+      doc(db, 'memberInvitesAdmin', newUid),
+      stripUndefined({
+        memberId: newUid,
+        orgId: ORG_ID,
+        phone,
+        email,
+        tempPassword,
+        status: 'pending',
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    if (isCreatorAdmin && assignedRole === 'admin') {
+      batch.set(doc(db, 'admins', newUid), {
+        uid: newUid,
+        grantedAt: serverTimestamp(),
+        grantedBy: params.creator.uid,
+      });
+    }
+
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `users/${newUid}`);
+  }
+
+  return {
+    member: {
+      memberId: newUid,
+      orgId: ORG_ID,
+      uid: newUid,
+      name: params.name.trim(),
+      roleTitle: params.roleTitle.trim() || 'موظف',
+      employeeNumber: params.employeeNumber?.trim() || undefined,
+      departmentId: params.departmentId,
+      departmentName: params.departmentName,
+      role: assignedRole,
+      canManageMembers: assignedCanManage,
+      accountStatus: 'active',
+      mustChangePassword: true,
+      signatureStatus: 'unregistered',
+      phone,
+      email,
+      updatedAt: nowIso,
+    },
+    adminMeta: {
+      memberId: newUid,
+      orgId: ORG_ID,
+      phone,
+      email,
+      tempPassword,
+      status: 'pending',
+      updatedAt: nowIso,
+    },
+    tempPassword,
+  };
+}
+
+/**
+ * Clears the mandatory `mustChangePassword` flag on both `/users/{uid}` and `/directory/{memberId}`
+ * immediately after the employee succeeds in calling Firebase `updatePassword`.
+ */
+export async function completeMandatoryPasswordChangeCloud(user: UserProfile): Promise<string> {
+  const nowIso = new Date().toISOString();
+  try {
+    await updateDoc(doc(db, 'users', user.uid), {
+      mustChangePassword: false,
+      passwordChangedAt: nowIso,
+      updatedAt: serverTimestamp(),
+    });
+    const dirRef = doc(db, 'directory', user.uid);
+    const dirSnap = await getDoc(dirRef);
+    if (dirSnap.exists() && dirSnap.data()?.mustChangePassword === true) {
+      await updateDoc(dirRef, {
+        mustChangePassword: false,
+        updatedAt: serverTimestamp(),
+      }).catch(() => undefined);
+    } else {
+      const linkedSnap = await getDocs(
+        query(collection(db, 'directory'), where('orgId', '==', ORG_ID), where('uid', '==', user.uid))
+      );
+      for (const d of linkedSnap.docs) {
+        if (d.data()?.mustChangePassword === true) {
+          await updateDoc(d.ref, {
+            mustChangePassword: false,
+            updatedAt: serverTimestamp(),
+          }).catch(() => undefined);
+        }
+      }
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `users/${user.uid}`);
+  }
+  return nowIso;
 }
 
 /**
@@ -1251,7 +1469,10 @@ export function subscribeOrgWorkspace(
           departmentId: d.departmentId || currentUser.departmentId,
           departmentName: d.departmentName || currentUser.departmentName,
           role: d.role || currentUser.role,
+          canManageMembers: d.role === 'admin' ? true : Boolean(d.canManageMembers),
           accountStatus: d.accountStatus || 'active',
+          mustChangePassword: Boolean(d.mustChangePassword),
+          passwordChangedAt: d.passwordChangedAt,
           inviteToken: d.inviteToken,
           signatureDeclarationAcceptedAt: d.signatureDeclarationAcceptedAt,
           signatureStatus: d.signatureStatus || 'unregistered',
@@ -1310,7 +1531,9 @@ export function subscribeOrgWorkspace(
               departmentId: d.departmentId,
               departmentName: d.departmentName,
               role: d.role,
+              canManageMembers: d.role === 'admin' ? true : Boolean(d.canManageMembers),
               accountStatus: d.accountStatus || 'active',
+              mustChangePassword: Boolean(d.mustChangePassword),
               signatureStatus: d.signatureStatus,
               approvedSignatureUrl: d.approvedSignatureUrl,
               delegationActive: Boolean(d.delegationActive),
@@ -1327,7 +1550,7 @@ export function subscribeOrgWorkspace(
     )
   );
 
-  if (currentUser.role === 'admin' && callbacks.onAdminInviteMeta) {
+  if (canUserManageMembers(currentUser) && callbacks.onAdminInviteMeta) {
     unsubs.push(
       onSnapshot(
         query(collection(db, 'memberInvitesAdmin'), where('orgId', '==', ORG_ID)),
@@ -1340,6 +1563,7 @@ export function subscribeOrgWorkspace(
                 orgId: d.orgId,
                 phone: d.phone,
                 email: d.email,
+                tempPassword: d.tempPassword,
                 inviteToken: d.inviteToken,
                 verificationMode: d.verificationMode,
                 plainVerificationCode: d.plainVerificationCode,

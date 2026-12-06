@@ -2,7 +2,11 @@ import mammoth from 'mammoth';
 import { PDFDocument } from 'pdf-lib';
 import QRCode from 'qrcode';
 import type { DocumentPage, Envelope, SignatureField } from '../types';
-import { formatArabicDateTime, resolveTabularSignerName } from './workflow';
+import {
+  formatArabicDateTime,
+  getEffectiveAppBaseUrl,
+  resolveTabularSignerName,
+} from './workflow';
 
 let pdfWorkerConfigured = false;
 
@@ -22,7 +26,7 @@ async function getPdfJs() {
  * Generates a crisp QR code Data URL pointing to the public verification URL.
  */
 export async function generateVerificationQrDataUrl(verificationCode: string): Promise<string> {
-  const origin = typeof window !== 'undefined' ? window.location.origin : 'https://wathiq.app';
+  const origin = getEffectiveAppBaseUrl();
   const verifyUrl = `${origin}/?verify=${encodeURIComponent(verificationCode)}`;
   return QRCode.toDataURL(verifyUrl, {
     width: 240,

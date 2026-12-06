@@ -2,12 +2,15 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   buildInitialTemplateVariables,
+  buildMemberCredentialsWhatsApp,
   buildMemberInviteWhatsApp,
+  buildShortInviteUrl,
   buildTabularDefaultFields,
   buildVerificationRecord,
   buildWhatsAppNotification,
   canDeleteEnvelope,
   canSignerSignNow,
+  canUserManageMembers,
   canUserSignWithFixedSignature,
   canUserUseStamp,
   clampFieldGeometry,
@@ -17,6 +20,7 @@ import {
   extractTemplateVariables,
   generateActivationCode,
   generateInviteToken,
+  generateTemporaryPassword,
   getActiveSigner,
   getRoleCapabilities,
   getRoleLabel,
@@ -25,15 +29,18 @@ import {
   getTemplateFieldsForRole,
   hashInviteVerificationCode,
   interpolateTemplateText,
+  isDevPreviewOrigin,
   isInviteValid,
   moveSignerInSequence,
   normalizeChallengeInput,
+  normalizePublicBaseUrl,
   normalizeWhatsAppPhone,
   reorderSignersById,
   resizeFieldFromHandle,
   resolveEffectiveSigner,
   resolveTabularSignerName,
   syncSignerTurnStatuses,
+  validateNewPassword,
   verifyInviteChallenge,
 } from './workflow.ts';
 import { DEFAULT_FINANCIAL_COMMITMENT_TEMPLATE } from '../data/seedData.ts';
@@ -552,7 +559,17 @@ test('supervisor role (مشرف) labels, capabilities, and official stamp RBAC w
 
 test('member invite challenge hashing supports random 4-char codes, phone last-4, Arabic digits, and rejects wrong codes', async () => {
   const token = generateInviteToken();
-  assert.match(token, /^INV-[A-Za-z0-9]{14}$/);
+  assert.match(token, /^[A-Za-z0-9]{10}$/);
+
+  assert.equal(normalizePublicBaseUrl('sign.company.sa/'), 'https://sign.company.sa');
+  assert.equal(normalizePublicBaseUrl('https://wathiq.run.app///'), 'https://wathiq.run.app');
+  assert.equal(normalizePublicBaseUrl('not-a-domain'), null);
+  assert.equal(
+    isDevPreviewOrigin('https://ais-dev-bpvorx2verz5ja3f7vdjqb-513301536125.europe-west1.run.app'),
+    true
+  );
+  assert.equal(isDevPreviewOrigin('https://sign.company.sa'), false);
+  assert.equal(buildShortInviteUrl('Ab12Cd34Ef', 'https://sign.company.sa/'), 'https://sign.company.sa/?i=Ab12Cd34Ef');
 
   const code = generateActivationCode(4);
   assert.equal(code.length, 4);
@@ -638,4 +655,63 @@ test('WhatsApp member invite payload respects code inclusion toggle and phone_la
   });
   assert.ok(phoneLast4.message.includes('آخر 4 أرقام'));
 });
+
+test('direct account provisioning: temporary password generator, password policy, delegated member management, and WhatsApp credentials', () => {
+  // 1. Temporary password generator produces readable 8+ char passwords containing upper, lower, and digit
+  for (let i = 0; i < 15; i += 1) {
+    const pwd = generateTemporaryPassword(8);
+    assert.equal(pwd.length, 8);
+    assert.match(pwd, /[A-Z]/);
+    assert.match(pwd, /[a-z]/);
+    assert.match(pwd, /\d/);
+    assert.equal(/[O0I1l]/.test(pwd), false);
+  }
+
+  // 2. Mandatory password change policy validation
+  assert.equal(validateNewPassword('abc123', 'abc123').valid, false); // too short
+  assert.equal(validateNewPassword('abcdefgh', 'abcdefgh').valid, false); // no digit
+  assert.equal(validateNewPassword('12345678', '12345678').valid, false); // no letter
+  assert.equal(validateNewPassword('Secure2026', 'Mismatch2026').valid, false); // mismatch
+  assert.equal(validateNewPassword('Wt7kP4mN', 'Wt7kP4mN', 'Wt7kP4mN').valid, false); // same as temp password
+  assert.equal(validateNewPassword('MyNewPass2026', 'MyNewPass2026', 'Wt7kP4mN').valid, true);
+
+  // 3. Delegated member management RBAC (Admin OR explicitly granted active member only)
+  assert.equal(canUserManageMembers(null), false);
+  assert.equal(canUserManageMembers({ role: 'admin', accountStatus: 'active' }), true);
+  assert.equal(
+    canUserManageMembers({ role: 'supervisor', canManageMembers: true, accountStatus: 'active' }),
+    true
+  );
+  assert.equal(
+    canUserManageMembers({ role: 'supervisor', canManageMembers: true, accountStatus: 'suspended' }),
+    false
+  );
+  assert.equal(
+    canUserManageMembers({ role: 'supervisor', canManageMembers: false, accountStatus: 'active' }),
+    false
+  );
+  assert.equal(
+    canUserManageMembers({ role: 'employee', canManageMembers: false, accountStatus: 'active' }),
+    false
+  );
+
+  // 4. WhatsApp credentials message includes Email, random temp password, login URL, and mandatory change notice
+  const credWa = buildMemberCredentialsWhatsApp({
+    memberName: 'ياسر الغامدي',
+    role: 'employee',
+    departmentName: 'الإدارة المالية',
+    phone: '+966 55 888 7766',
+    email: 'yasser@afaq-corp.sa',
+    tempPassword: 'Wt7kP4mN',
+    mustChangePassword: true,
+    loginUrl: 'https://sign.afaq-corp.sa',
+  });
+  assert.equal(credWa.digits, '966558887766');
+  assert.ok(credWa.waWebUrl.startsWith('https://wa.me/966558887766?text='));
+  assert.ok(credWa.message.includes('yasser@afaq-corp.sa'));
+  assert.ok(credWa.message.includes('Wt7kP4mN'));
+  assert.ok(credWa.message.includes('https://sign.afaq-corp.sa'));
+  assert.ok(credWa.message.includes('تغيير كلمة المرور'));
+});
+
 

@@ -97,13 +97,13 @@ export function Sidebar({
     },
   ];
 
-  if (currentUser.role === 'admin') {
+  if (currentUser.role === 'admin' || currentUser.canManageMembers) {
     navItems.push({
       id: 'admin',
-      label: 'لوحة تحكم الأعضاء',
+      label: currentUser.role === 'admin' ? 'لوحة تحكم الأعضاء' : 'إدارة الأعضاء',
       icon: Shield,
-      count: counts.pendingSignatureRequests,
-      highlightCount: counts.pendingSignatureRequests > 0,
+      count: currentUser.role === 'admin' ? counts.pendingSignatureRequests : undefined,
+      highlightCount: currentUser.role === 'admin' && counts.pendingSignatureRequests > 0,
     });
   }
 

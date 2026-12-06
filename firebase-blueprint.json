@@ -15,7 +15,10 @@
         "departmentId": { "type": "string", "maxLength": 128 },
         "departmentName": { "type": "string", "maxLength": 120 },
         "role": { "type": "string", "enum": ["admin", "manager", "supervisor", "employee"] },
+        "canManageMembers": { "type": "boolean" },
         "accountStatus": { "type": "string", "enum": ["invited", "active", "suspended"] },
+        "mustChangePassword": { "type": "boolean" },
+        "passwordChangedAt": { "type": "string", "maxLength": 40 },
         "inviteToken": { "type": "string", "maxLength": 128 },
         "signatureDeclarationAcceptedAt": { "type": "string", "maxLength": 40 },
         "signatureStatus": { "type": "string", "enum": ["unregistered", "pending_approval", "approved"] },
@@ -45,7 +48,9 @@
         "departmentId": { "type": "string", "maxLength": 128 },
         "departmentName": { "type": "string", "maxLength": 120 },
         "role": { "type": "string", "enum": ["admin", "manager", "supervisor", "employee"] },
+        "canManageMembers": { "type": "boolean" },
         "accountStatus": { "type": "string", "enum": ["invited", "active", "suspended"] },
+        "mustChangePassword": { "type": "boolean" },
         "signatureStatus": { "type": "string", "enum": ["unregistered", "pending_approval", "approved"] },
         "approvedSignatureUrl": { "type": "string", "maxLength": 120000 },
         "delegationActive": { "type": "boolean" },
@@ -81,13 +86,14 @@
     },
     "MemberAdminInviteMeta": {
       "title": "MemberAdminInviteMeta",
-      "description": "Admin-only private metadata for invited members storing phone number, corporate email, active invite token, and visible 4-character verification code.",
+      "description": "Admin/delegated-manager private metadata for provisioned members storing phone, email, and initial temporary password.",
       "type": "object",
       "properties": {
         "memberId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "orgId": { "type": "string", "minLength": 1, "maxLength": 64 },
         "phone": { "type": "string", "maxLength": 32 },
         "email": { "type": "string", "maxLength": 160 },
+        "tempPassword": { "type": "string", "maxLength": 64 },
         "inviteToken": { "type": "string", "maxLength": 128 },
         "verificationMode": { "type": "string", "enum": ["random_code", "phone_last4"] },
         "plainVerificationCode": { "type": "string", "maxLength": 16 },
@@ -95,7 +101,7 @@
         "status": { "type": "string", "enum": ["pending", "accepted", "revoked"] },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["memberId", "orgId", "inviteToken", "verificationMode", "plainVerificationCode", "expiresAt", "status", "updatedAt"]
+      "required": ["memberId", "orgId", "status", "updatedAt"]
     },
     "Department": {
       "title": "Department",

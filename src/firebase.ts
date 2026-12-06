@@ -1,5 +1,12 @@
-import { initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider } from 'firebase/auth';
+import { getApps, initializeApp } from 'firebase/app';
+import {
+  createUserWithEmailAndPassword,
+  getAuth,
+  GoogleAuthProvider,
+  inMemoryPersistence,
+  setPersistence,
+  signOut,
+} from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
@@ -12,6 +19,27 @@ export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+/**
+ * Creates a Firebase Email/Password account using an isolated secondary Firebase App
+ * with in-memory persistence so the currently logged-in Admin session is never disrupted.
+ */
+export async function provisionAuthUserWithSecondaryApp(
+  email: string,
+  tempPassword: string
+): Promise<string> {
+  const existingSecondary = getApps().find((a) => a.name === 'wathiq-member-provisioner');
+  const secondaryApp =
+    existingSecondary || initializeApp(firebaseConfig, 'wathiq-member-provisioner');
+  const secondaryAuth = getAuth(secondaryApp);
+  await setPersistence(secondaryAuth, inMemoryPersistence);
+  try {
+    const cred = await createUserWithEmailAndPassword(secondaryAuth, email.trim(), tempPassword);
+    return cred.user.uid;
+  } finally {
+    await signOut(secondaryAuth).catch(() => undefined);
+  }
+}
 
 export enum OperationType {
   CREATE = 'create',

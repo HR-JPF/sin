@@ -908,12 +908,105 @@ function randomCharsFromSet(alphabet: string, length: number): string {
   return out;
 }
 
+export const PUBLIC_APP_URL_STORAGE_KEY = 'wathiq_public_app_url';
+
 /**
- * Generates a URL-safe, Firestore-ID-valid single-use member invitation token.
+ * Normalizes a user-supplied public app base URL (origin + optional path, no trailing slash).
+ * Returns null if invalid.
+ */
+export function normalizePublicBaseUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(withScheme);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    if (!parsed.hostname || !parsed.hostname.includes('.')) {
+      if (parsed.hostname !== 'localhost') return null;
+    }
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.origin}${cleanPath}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Detects whether a URL is a private AI Studio development preview URL (ais-dev-*)
+ * that blocks external users/phones with Google 403 or Safari cookie warnings.
+ */
+export function isDevPreviewOrigin(url: string): boolean {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return host.startsWith('ais-dev-');
+  } catch {
+    return url.toLowerCase().includes('ais-dev-');
+  }
+}
+
+/**
+ * Reads the saved custom public app URL from localStorage if configured.
+ */
+export function getSavedPublicAppUrl(): string {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return '';
+    const saved = window.localStorage.getItem(PUBLIC_APP_URL_STORAGE_KEY) || '';
+    return normalizePublicBaseUrl(saved) || '';
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Persists or clears the custom public app URL in localStorage.
+ */
+export function savePublicAppUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    try {
+      window.localStorage?.removeItem(PUBLIC_APP_URL_STORAGE_KEY);
+    } catch {
+      // ignore storage restrictions
+    }
+    return '';
+  }
+  const normalized = normalizePublicBaseUrl(trimmed);
+  if (!normalized) return null;
+  try {
+    window.localStorage?.setItem(PUBLIC_APP_URL_STORAGE_KEY, normalized);
+  } catch {
+    // ignore storage restrictions
+  }
+  return normalized;
+}
+
+/**
+ * Returns the effective base URL for WhatsApp invites, signing links, and QR codes.
+ * Prefers the admin-configured public deployed URL over window.location.origin.
+ */
+export function getEffectiveAppBaseUrl(): string {
+  const saved = getSavedPublicAppUrl();
+  if (saved) return saved;
+  if (typeof window !== 'undefined' && window.location?.origin) {
+    return window.location.origin;
+  }
+  return 'https://wathiq.app';
+}
+
+/**
+ * Builds a compact hybrid invite URL (`/?i=TOKEN`) using the effective public base URL.
+ */
+export function buildShortInviteUrl(token: string, baseUrl?: string): string {
+  const base = (baseUrl ? normalizePublicBaseUrl(baseUrl) : null) || getEffectiveAppBaseUrl();
+  return `${base}/?i=${encodeURIComponent(token)}`;
+}
+
+/**
+ * Generates a compact, URL-safe, Firestore-ID-valid single-use member invitation token (10 chars).
  */
 export function generateInviteToken(): string {
   const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789';
-  return `INV-${randomCharsFromSet(alphabet, 14)}`;
+  return randomCharsFromSet(alphabet, 10);
 }
 
 /**
@@ -1020,6 +1113,132 @@ export function buildMemberInviteWhatsApp(params: {
   }
 
   lines.push(`ملاحظة: الرابط صالح للاستخدام مرة واحدة فقط خلال 72 ساعة.`);
+  lines.push(`مع التحية — إدارة النظام في منصة وثّق`);
+
+  const message = lines.join('\n');
+  const waWebUrl = digits
+    ? `https://wa.me/${digits}?text=${encodeURIComponent(message)}`
+    : `https://wa.me/?text=${encodeURIComponent(message)}`;
+
+  return { message, waWebUrl, digits };
+}
+
+/**
+ * Generates a strong, readable random temporary password (guaranteed uppercase, lowercase, and digit)
+ * using Web Crypto API, excluding visually ambiguous characters (0, O, 1, l, I).
+ */
+export function generateTemporaryPassword(length = 8): string {
+  const safeLen = Math.max(8, Math.min(20, length));
+  const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const lower = 'abcdefghjkmnpqrstuvwxyz';
+  const digits = '23456789';
+  const all = `${upper}${lower}${digits}`;
+
+  const chars: string[] = [
+    randomCharsFromSet(upper, 1),
+    randomCharsFromSet(lower, 1),
+    randomCharsFromSet(digits, 1),
+    ...randomCharsFromSet(all, safeLen - 3).split(''),
+  ];
+
+  // Fisher-Yates shuffle with cryptographic randomness
+  const randBytes = new Uint8Array(chars.length);
+  if (typeof globalThis.crypto !== 'undefined' && globalThis.crypto.getRandomValues) {
+    globalThis.crypto.getRandomValues(randBytes);
+  } else {
+    for (let i = 0; i < randBytes.length; i++) {
+      randBytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  for (let i = chars.length - 1; i > 0; i--) {
+    const j = randBytes[i] % (i + 1);
+    const tmp = chars[i];
+    chars[i] = chars[j];
+    chars[j] = tmp;
+  }
+  return chars.join('');
+}
+
+/**
+ * Validates a new password chosen during the mandatory first-login password change gate.
+ */
+export function validateNewPassword(
+  newPassword: string,
+  confirmPassword: string,
+  currentOrTempPassword?: string
+): { valid: boolean; error?: string } {
+  if (!newPassword || newPassword.length < 8) {
+    return { valid: false, error: 'يجب أن تتكون كلمة المرور الجديدة من 8 خانات على الأقل.' };
+  }
+  if (!/[A-Za-z]/.test(newPassword) || !/\d/.test(newPassword)) {
+    return {
+      valid: false,
+      error: 'يجب أن تحتوي كلمة المرور الجديدة على أحرف إنجليزية وأرقام معاً.',
+    };
+  }
+  if (currentOrTempPassword && newPassword === currentOrTempPassword) {
+    return {
+      valid: false,
+      error: 'يجب اختيار كلمة مرور جديدة مختلفة عن كلمة المرور المؤقتة.',
+    };
+  }
+  if (newPassword !== confirmPassword) {
+    return { valid: false, error: 'كلمتا المرور غير متطابقتين.' };
+  }
+  return { valid: true };
+}
+
+/**
+ * Checks whether a user has authority to create/provision member accounts:
+ * strictly System Admin OR an active member explicitly granted `canManageMembers`.
+ */
+export function canUserManageMembers(
+  user: Pick<UserProfile, 'role' | 'canManageMembers' | 'accountStatus'> | null | undefined
+): boolean {
+  if (!user) return false;
+  if (user.accountStatus === 'suspended') return false;
+  return user.role === 'admin' || Boolean(user.canManageMembers);
+}
+
+/**
+ * Builds an Arabic WhatsApp message delivering a newly provisioned member's login email,
+ * random temporary password, and direct platform login URL.
+ */
+export function buildMemberCredentialsWhatsApp(params: {
+  memberName: string;
+  role: UserRole;
+  departmentName: string;
+  phone: string;
+  email: string;
+  tempPassword?: string;
+  mustChangePassword?: boolean;
+  loginUrl: string;
+  organizationName?: string;
+}): { message: string; waWebUrl: string; digits: string } {
+  const digits = normalizeWhatsAppPhone(params.phone);
+  const org = params.organizationName || 'شركة آفاق الأعمال المتقدمة المحدودة';
+  const roleLabel = getRoleLabel(params.role);
+
+  const lines = [
+    `السلام عليكم أ. ${params.memberName}،`,
+    `تم إنشاء حسابك الرسمي في منصة «وثّق» للتوقيع الإلكتروني التابعة لـ ${org}.`,
+    `• الإدارة: ${params.departmentName}`,
+    `• الصلاحية: ${roleLabel}`,
+    ``,
+    `بيانات الدخول الخاصة بك:`,
+    `• رابط المنصة: ${params.loginUrl}`,
+    `• البريد الإلكتروني: ${params.email}`,
+  ];
+
+  if (params.tempPassword && params.mustChangePassword !== false) {
+    lines.push(`• كلمة المرور المؤقتة: ${params.tempPassword}`);
+    lines.push(``);
+    lines.push(`تنبيه أمني: عند أول دخول ستظهر لك شاشة إجبارية لتغيير كلمة المرور المؤقتة إلى كلمة مرور خاصة بك، وبعدها يمكنك رفع توقيعك الثابت لاعتماده.`);
+  } else {
+    lines.push(``);
+    lines.push(`يمكنك تسجيل الدخول مباشرة ببريدك الإلكتروني وكلمة المرور الخاصة بك (أو استخدام خيار «نسيت كلمة المرور؟» عند الحاجة).`);
+  }
+
   lines.push(`مع التحية — إدارة النظام في منصة وثّق`);
 
   const message = lines.join('\n');

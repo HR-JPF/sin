@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Check,
   Clock,
   FileText,
   MessageSquare,
@@ -25,6 +26,8 @@ import {
 interface DashboardViewProps {
   envelopes: Envelope[];
   currentUser: UserProfile;
+  pendingSignatureCount?: number;
+  onOpenSignatureApprovals?: () => void;
   onCreateNew: () => void;
   onOpenStudio: (envelopeId: string, initialMode?: 'prepare' | 'sign') => void;
   onOpenAudit: (envelope: Envelope) => void;
@@ -66,6 +69,8 @@ function sourceTypeLabel(source: Envelope['sourceType']): string {
 export function DashboardView({
   envelopes,
   currentUser,
+  pendingSignatureCount = 0,
+  onOpenSignatureApprovals,
   onCreateNew,
   onOpenStudio,
   onOpenAudit,
@@ -133,6 +138,30 @@ export function DashboardView({
           <span>رفع ملف أو اختيار قالب</span>
         </button>
       </div>
+
+      {/* Prominent Pending Signature Approval Alert Banner for Full Admin */}
+      {currentUser.role === 'admin' && pendingSignatureCount > 0 && onOpenSignatureApprovals && (
+        <div
+          data-testid="dashboard-pending-signature-banner"
+          className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3.5 flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-2.5 text-xs text-amber-950">
+            <Clock className="h-4 w-4 text-amber-700 shrink-0" />
+            <span>
+              يوجد <span className="font-bold">{pendingSignatureCount}</span> طلب اعتماد توقيع ثابت
+              بانتظار موافقتك.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenSignatureApprovals}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-amber-700 hover:bg-amber-800 px-3.5 py-1.5 text-xs font-semibold text-white cursor-pointer"
+          >
+            <Check className="h-3.5 w-3.5" />
+            <span>مراجعة واعتماد التواقيع الآن</span>
+          </button>
+        </div>
+      )}
 
       {/* Single-elevation 4-Column KPI Strip */}
       <section

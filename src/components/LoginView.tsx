@@ -17,7 +17,6 @@ interface LoginViewProps {
   onGoogleSignIn: () => void;
   onEmailSignIn: (email: string, password: string) => Promise<void>;
   onForgotPassword: (email: string) => Promise<void>;
-  onOpenInviteToken: (token: string) => void;
   onEnterDemoMode: (role: 'admin' | 'supervisor' | 'employee') => void;
   signingIn: boolean;
   errorMessage: string | null;
@@ -27,7 +26,6 @@ export function LoginView({
   onGoogleSignIn,
   onEmailSignIn,
   onForgotPassword,
-  onOpenInviteToken,
   onEnterDemoMode,
   signingIn,
   errorMessage,
@@ -41,9 +39,6 @@ export function LoginView({
   const [resetSending, setResetSending] = useState(false);
   const [resetSent, setResetSent] = useState(false);
   const [resetError, setResetError] = useState<string | null>(null);
-
-  const [showInviteBox, setShowInviteBox] = useState(false);
-  const [inviteInput, setInviteInput] = useState('');
 
   const handleEmailSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -75,24 +70,6 @@ export function LoginView({
     }
   };
 
-  const handleInviteSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    const raw = inviteInput.trim();
-    if (!raw) return;
-    let extracted = raw;
-    try {
-      if (raw.includes('invite=')) {
-        const parsed = new URL(raw.startsWith('http') ? raw : `https://example.com/${raw}`);
-        const param = parsed.searchParams.get('invite');
-        if (param) extracted = param;
-      }
-    } catch {
-      const m = raw.match(/invite=([A-Za-z0-9_-]+)/);
-      if (m) extracted = m[1];
-    }
-    onOpenInviteToken(extracted);
-  };
-
   return (
     <div dir="rtl" className="min-h-screen bg-[#F8FAFC] flex flex-col-reverse lg:flex-row">
       {/* Right Panel (RTL Start): Clean Corporate Brand & Value Proposition */}
@@ -113,8 +90,9 @@ export function LoginView({
               اعتمادات وتوقيعات موثّقة بتسلسل إداري منضبط
             </h1>
             <p className="text-xs sm:text-sm text-slate-300 leading-relaxed max-w-md">
-              نظام متكامل لشركتك لإدارة الأعضاء عبر دعوات واتساب الهجينة، التوقيعات الثابتة
-              المعتمدة، الأختام الرسمية حسب الصلاحية، ومسارات الاعتماد مع تحقق فوري عبر رمز QR.
+              نظام متكامل لشركتك لإنشاء حسابات الأعضاء بكلمات مرور مؤقتة عبر واتساب، التوقيعات
+              الثابتة المعتمدة، الأختام الرسمية حسب الصلاحية، ومسارات الاعتماد مع تحقق فوري عبر رمز
+              QR.
             </p>
           </div>
 
@@ -344,37 +322,16 @@ export function LoginView({
                   className="w-full flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-60 text-slate-800 px-4 py-2.5 text-xs font-semibold transition-colors cursor-pointer"
                 >
                   <LogIn className="h-4 w-4 text-[#0F766E]" />
-                  <span>تسجيل الدخول بحساب Google</span>
+                  <span>تسجيل الدخول بحساب Google (للمسجّلين فقط)</span>
                 </button>
 
-                {/* Manual Invite Token Disclosure */}
-                <div className="pt-1 border-t border-slate-100">
-                  <button
-                    type="button"
-                    onClick={() => setShowInviteBox((v) => !v)}
-                    className="w-full flex items-center justify-center gap-1.5 text-xs font-semibold text-[#0F766E] hover:underline py-1 cursor-pointer"
-                  >
-                    <KeyRound className="h-3.5 w-3.5" />
-                    <span>لدي رابط أو رمز دعوة لتفعيل عضوية جديدة</span>
-                  </button>
-                  {showInviteBox && (
-                    <form onSubmit={handleInviteSubmit} className="mt-2.5 flex items-center gap-2">
-                      <input
-                        type="text"
-                        dir="ltr"
-                        value={inviteInput}
-                        onChange={(e) => setInviteInput(e.target.value)}
-                        placeholder="INV-XXXXXXXXXXXXXX"
-                        className="flex-1 rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono text-slate-900 focus:border-[#0F766E] focus:outline-none"
-                      />
-                      <button
-                        type="submit"
-                        className="rounded-lg bg-slate-900 hover:bg-slate-800 px-3 py-2 text-xs font-semibold text-white cursor-pointer shrink-0"
-                      >
-                        فتح
-                      </button>
-                    </form>
-                  )}
+                {/* Closed Registration Policy Notice */}
+                <div className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-[11px] text-slate-600 leading-relaxed flex items-start gap-2">
+                  <KeyRound className="h-3.5 w-3.5 text-[#0F766E] shrink-0 mt-0.5" />
+                  <span>
+                    <span className="font-bold text-slate-800">التسجيل الذاتي مغلق:</span> تُنشأ
+                    الحسابات وتُرسل كلمات المرور المؤقتة حصرياً عبر مدير النظام أو من يمنحه الصلاحية.
+                  </span>
                 </div>
 
                 {/* Local Demo Preview Options */}
