@@ -1,20 +1,34 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Clock,
   Eraser,
+  Eye,
+  EyeOff,
+  KeyRound,
   Lock,
+  Mail,
   PenTool,
+  Phone,
   Send,
   ShieldAlert,
+  ShieldCheck,
   Upload,
   UserCheck,
 } from 'lucide-react';
 import type { DirectoryMember, SignatureChangeRequest, UserProfile } from '../types';
-import { formatArabicDateTime, getRoleCapabilities, getRoleLabel } from '../utils/workflow';
+import {
+  formatArabicDateTime,
+  getEffectiveUserPermissions,
+  getEnvelopeVisibilityLabel,
+  getRoleCapabilities,
+  getRoleLabel,
+} from '../utils/workflow';
 
 interface ProfileSignatureViewProps {
   currentUser: UserProfile;
+  authMode: 'firebase' | 'demo';
+  hasPasswordProvider: boolean;
   directory: DirectoryMember[];
   myRequests: SignatureChangeRequest[];
   onSubmitSignatureRequest: (
@@ -29,14 +43,20 @@ interface ProfileSignatureViewProps {
     delegationStart?: string;
     delegationEnd?: string;
   }) => Promise<void> | void;
+  onUpdatePhone: (phone: string) => Promise<void>;
+  onChangePassword: (currentPassword: string, newPassword: string) => Promise<void>;
 }
 
 export function ProfileSignatureView({
   currentUser,
+  authMode,
+  hasPasswordProvider,
   directory,
   myRequests,
   onSubmitSignatureRequest,
   onUpdateDelegation,
+  onUpdatePhone,
+  onChangePassword,
 }: ProfileSignatureViewProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [showRequestForm, setShowRequestForm] = useState(
@@ -62,6 +82,112 @@ export function ProfileSignatureView({
       new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString().slice(0, 10)
   );
   const [savingDelegation, setSavingDelegation] = useState(false);
+
+  // Account & Security Settings state (Phone + Password)
+  const [phoneInput, setPhoneInput] = useState(currentUser.phone || '+9665');
+  const [savingPhone, setSavingPhone] = useState(false);
+  const [phoneFeedback, setPhoneFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(
+    null
+  );
+
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [showPasswords, setShowPasswords] = useState(false);
+  const [savingPassword, setSavingPassword] = useState(false);
+  const [passwordFeedback, setPasswordFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+
+  useEffect(() => {
+    setPhoneInput(currentUser.phone || '+9665');
+  }, [currentUser.phone]);
+
+  const effectivePerms = getEffectiveUserPermissions(currentUser);
+
+  const hasMinLength = newPassword.length >= 8;
+  const hasLetterAndDigit = /[A-Za-z]/.test(newPassword) && /\d/.test(newPassword);
+  const passwordsMatch = newPassword.length > 0 && newPassword === confirmPassword;
+
+  const handleSavePhone = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPhoneFeedback(null);
+    const digitsOnly = phoneInput.replace(/\D/g, '');
+    if (digitsOnly.length < 9) {
+      setPhoneFeedback({
+        type: 'error',
+        text: 'يرجى إدخال رقم جوال صحيح (9 أرقام على الأقل).',
+      });
+      return;
+    }
+    setSavingPhone(true);
+    try {
+      await onUpdatePhone(phoneInput.trim());
+      setPhoneFeedback({
+        type: 'success',
+        text: 'تم تحديث رقم الجوال بنجاح.',
+      });
+    } catch (err) {
+      setPhoneFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'تعذر تحديث رقم الجوال. يرجى المحاولة مجدداً.',
+      });
+    } finally {
+      setSavingPhone(false);
+    }
+  };
+
+  const handleSavePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPasswordFeedback(null);
+    if (authMode === 'firebase' && !currentPassword.trim()) {
+      setPasswordFeedback({
+        type: 'error',
+        text: 'يرجى إدخال كلمة المرور الحالية أولاً للتحقق من هويتك.',
+      });
+      return;
+    }
+    if (!hasMinLength || !hasLetterAndDigit) {
+      setPasswordFeedback({
+        type: 'error',
+        text: 'كلمة المرور الجديدة يجب أن تتكون من 8 خانات على الأقل وتحتوي على أحرف وأرقام.',
+      });
+      return;
+    }
+    if (!passwordsMatch) {
+      setPasswordFeedback({
+        type: 'error',
+        text: 'كلمتا المرور الجديدتان غير متطابقتين.',
+      });
+      return;
+    }
+    if (currentPassword && currentPassword === newPassword) {
+      setPasswordFeedback({
+        type: 'error',
+        text: 'يرجى اختيار كلمة مرور جديدة مختلفة عن كلمة المرور الحالية.',
+      });
+      return;
+    }
+    setSavingPassword(true);
+    try {
+      await onChangePassword(currentPassword, newPassword);
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+      setPasswordFeedback({
+        type: 'success',
+        text: 'تم تغيير كلمة المرور بنجاح وتأمين حسابك.',
+      });
+    } catch (err) {
+      setPasswordFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'تعذر تغيير كلمة المرور. يرجى التحقق من كلمة المرور الحالية.',
+      });
+    } finally {
+      setSavingPassword(false);
+    }
+  };
 
   const colleagues = directory.filter(
     (m) => m.memberId !== currentUser.uid && m.uid !== currentUser.uid
@@ -210,7 +336,7 @@ export function ProfileSignatureView({
       {/* Employee Profile Summary Strip */}
       <section className="grid grid-cols-1 md:grid-cols-3 gap-px bg-slate-200 border border-slate-200 rounded-xl overflow-hidden">
         <div className="p-5 bg-white">
-          <div className="text-xs text-slate-500">الاسم والمسمى</div>
+          <div className="text-xs text-slate-500">الاسم والمسمى وبيانات التواصل</div>
           <div className="mt-1 text-base font-bold text-slate-900">{currentUser.name}</div>
           <div className="text-xs text-slate-500 mt-0.5 flex flex-wrap items-center gap-1.5">
             <span>{currentUser.roleTitle || 'موظف'}</span>
@@ -223,12 +349,26 @@ export function ProfileSignatureView({
               </>
             )}
           </div>
+          <div className="mt-2 space-y-1 text-[11px] text-slate-500">
+            {currentUser.email && (
+              <div className="flex items-center gap-1.5 font-mono truncate" dir="ltr">
+                <Mail className="h-3 w-3 text-slate-400 shrink-0" />
+                <span className="truncate">{currentUser.email}</span>
+              </div>
+            )}
+            <div className="flex items-center gap-1.5 font-mono" dir="ltr">
+              <Phone className="h-3 w-3 text-slate-400 shrink-0" />
+              <span data-testid="profile-summary-phone">
+                {currentUser.phone || 'غير مسجل'}
+              </span>
+            </div>
+          </div>
         </div>
         <div className="p-5 bg-white">
-          <div className="text-xs text-slate-500">الإدارة والصلاحية</div>
+          <div className="text-xs text-slate-500">الإدارة والصلاحية ونطاق العرض</div>
           <div className="mt-1 text-base font-bold text-slate-900">{currentUser.departmentName}</div>
           <div className="text-xs font-semibold text-[#0F766E] mt-0.5">
-            {getRoleLabel(currentUser.role)}
+            {getRoleLabel(currentUser.role)} · {getEnvelopeVisibilityLabel(effectivePerms.envelopeVisibility)}
           </div>
           <div className="text-[11px] text-slate-500 mt-1 leading-relaxed">
             {getRoleCapabilities(currentUser.role).summary}
@@ -254,7 +394,230 @@ export function ProfileSignatureView({
               </span>
             )}
           </div>
+          {currentUser.passwordChangedAt && (
+            <div className="mt-2 text-[11px] text-slate-400">
+              آخر تحديث لكلمة المرور:{' '}
+              <span className="font-mono">{formatArabicDateTime(currentUser.passwordChangedAt)}</span>
+            </div>
+          )}
         </div>
+      </section>
+
+      {/* Account & Security Settings (Phone Number & Password Change) */}
+      <section
+        data-testid="employee-security-panel"
+        aria-label="إعدادات الحساب والأمان"
+        className="grid grid-cols-1 lg:grid-cols-2 gap-6"
+      >
+        {/* Card 1: Phone Number Update */}
+        <form
+          onSubmit={handleSavePhone}
+          className="bg-white border border-slate-200 rounded-xl p-6 space-y-4 flex flex-col justify-between"
+        >
+          <div className="space-y-4">
+            <div>
+              <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                <Phone className="h-4 w-4 text-[#0F766E]" />
+                <span>تحديث رقم الجوال وبيانات التواصل</span>
+              </h2>
+              <p className="text-xs text-slate-500 mt-1 leading-relaxed">
+                يُستخدم رقم الجوال لإشعارات الواتساب وتنبيهات المعاملات التي يحين دورك لتوقيعها.
+              </p>
+            </div>
+
+            {phoneFeedback && (
+              <div
+                className={`rounded-lg border px-3 py-2 text-xs font-medium ${
+                  phoneFeedback.type === 'success'
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                    : 'border-rose-200 bg-rose-50 text-rose-800'
+                }`}
+              >
+                {phoneFeedback.text}
+              </div>
+            )}
+
+            <div className="space-y-1.5">
+              <label htmlFor="profile-phone-input" className="block text-xs font-semibold text-slate-700">
+                رقم الجوال (واتساب)
+              </label>
+              <input
+                id="profile-phone-input"
+                type="tel"
+                dir="ltr"
+                required
+                value={phoneInput}
+                onChange={(e) => setPhoneInput(e.target.value)}
+                placeholder="+9665XXXXXXXX"
+                className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-sm font-mono text-slate-900 focus:border-[#0F766E] focus:outline-none"
+              />
+            </div>
+
+            {currentUser.email && (
+              <div className="rounded-lg bg-slate-50 border border-slate-200 px-3 py-2.5 text-xs text-slate-600 flex items-center justify-between gap-2">
+                <span>البريد الإلكتروني المسجّل:</span>
+                <span dir="ltr" className="font-mono font-semibold text-slate-800 truncate">
+                  {currentUser.email}
+                </span>
+              </div>
+            )}
+          </div>
+
+          <button
+            type="submit"
+            disabled={savingPhone}
+            className="w-full rounded-lg bg-[#0F766E] hover:bg-[#0D5C56] disabled:opacity-50 px-4 py-2.5 text-xs font-semibold text-white cursor-pointer"
+          >
+            {savingPhone ? 'جاري حفظ رقم الجوال...' : 'حفظ رقم الجوال'}
+          </button>
+        </form>
+
+        {/* Card 2: Password Change */}
+        <form
+          onSubmit={handleSavePassword}
+          className="bg-white border border-slate-200 rounded-xl p-6 space-y-4"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                <KeyRound className="h-4 w-4 text-[#0F766E]" />
+                <span>تغيير كلمة المرور</span>
+              </h2>
+              <p className="text-xs text-slate-500 mt-1">
+                يمكنك تحديث كلمة المرور الخاصة بحسابك في أي وقت لتعزيز الأمان.
+              </p>
+            </div>
+            {(authMode === 'demo' || hasPasswordProvider) && (
+              <button
+                type="button"
+                onClick={() => setShowPasswords((v) => !v)}
+                aria-label={showPasswords ? 'إخفاء كلمات المرور' : 'إظهار كلمات المرور'}
+                className="p-1.5 rounded-lg border border-slate-200 text-slate-500 hover:text-slate-800 cursor-pointer shrink-0"
+              >
+                {showPasswords ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+              </button>
+            )}
+          </div>
+
+          {authMode === 'firebase' && !hasPasswordProvider ? (
+            <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2 text-xs text-slate-600">
+              <div className="flex items-center gap-2 font-bold text-slate-800">
+                <ShieldCheck className="h-4 w-4 text-[#0F766E]" />
+                <span>الدخول مرتبط بحساب Google</span>
+              </div>
+              <p className="leading-relaxed">
+                يتم تسجيل دخولك عبر مصادقة Google الآمنة مباشرة ولا يحتاج هذا الحساب إلى كلمة مرور
+                منفصلة داخل المنصة.
+              </p>
+            </div>
+          ) : (
+            <>
+              {passwordFeedback && (
+                <div
+                  className={`rounded-lg border px-3 py-2 text-xs font-medium ${
+                    passwordFeedback.type === 'success'
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                      : 'border-rose-200 bg-rose-50 text-rose-800'
+                  }`}
+                >
+                  {passwordFeedback.text}
+                </div>
+              )}
+
+              <div className="space-y-2.5">
+                <div className="space-y-1">
+                  <label
+                    htmlFor="profile-current-password"
+                    className="block text-xs font-semibold text-slate-700"
+                  >
+                    كلمة المرور الحالية
+                  </label>
+                  <input
+                    id="profile-current-password"
+                    type={showPasswords ? 'text' : 'password'}
+                    dir="ltr"
+                    required={authMode === 'firebase'}
+                    value={currentPassword}
+                    onChange={(e) => setCurrentPassword(e.target.value)}
+                    placeholder="أدخل كلمة المرور الحالية"
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono placeholder:font-sans text-slate-900 focus:border-[#0F766E] focus:outline-none"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="profile-new-password"
+                      className="block text-xs font-semibold text-slate-700"
+                    >
+                      كلمة المرور الجديدة
+                    </label>
+                    <input
+                      id="profile-new-password"
+                      type={showPasswords ? 'text' : 'password'}
+                      dir="ltr"
+                      required
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                      placeholder="8 خانات (أحرف + أرقام)"
+                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono placeholder:font-sans text-slate-900 focus:border-[#0F766E] focus:outline-none"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="profile-confirm-password"
+                      className="block text-xs font-semibold text-slate-700"
+                    >
+                      تأكيد كلمة المرور الجديدة
+                    </label>
+                    <input
+                      id="profile-confirm-password"
+                      type={showPasswords ? 'text' : 'password'}
+                      dir="ltr"
+                      required
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      placeholder="أعد كتابة كلمة المرور"
+                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono placeholder:font-sans text-slate-900 focus:border-[#0F766E] focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-3 text-[11px] pt-0.5">
+                  <span
+                    className={`inline-flex items-center gap-1 ${
+                      hasMinLength ? 'text-emerald-700 font-semibold' : 'text-slate-400'
+                    }`}
+                  >
+                    <CheckCircle2 className="h-3 w-3" /> 8 خانات فأكثر
+                  </span>
+                  <span
+                    className={`inline-flex items-center gap-1 ${
+                      hasLetterAndDigit ? 'text-emerald-700 font-semibold' : 'text-slate-400'
+                    }`}
+                  >
+                    <CheckCircle2 className="h-3 w-3" /> أحرف وأرقام
+                  </span>
+                  <span
+                    className={`inline-flex items-center gap-1 ${
+                      passwordsMatch ? 'text-emerald-700 font-semibold' : 'text-slate-400'
+                    }`}
+                  >
+                    <CheckCircle2 className="h-3 w-3" /> متطابقتان
+                  </span>
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={savingPassword}
+                className="w-full rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 px-4 py-2.5 text-xs font-semibold text-white cursor-pointer"
+              >
+                {savingPassword ? 'جاري تحديث كلمة المرور...' : 'تحديث كلمة المرور'}
+              </button>
+            </>
+          )}
+        </form>
       </section>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">

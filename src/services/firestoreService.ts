@@ -41,25 +41,66 @@ import type {
   WordTemplate,
 } from '../types';
 import {
-  DEFAULT_FINANCIAL_COMMITMENT_TEMPLATE,
-  DEFAULT_FINANCIAL_COMMITMENT_WORKFLOW,
   INITIAL_APPROVAL_WORKFLOWS,
   INITIAL_DEPARTMENTS,
-  INITIAL_DIRECTORY,
-  INITIAL_ENVELOPES,
-  INITIAL_SIGNATURE_REQUESTS,
   INITIAL_STAMPS,
   INITIAL_TEMPLATES,
 } from '../data/seedData';
 import {
   buildVerificationRecord,
   canUserManageMembers,
+  computeEnvelopeAccessIndex,
   extractPhoneLast4,
   generateActivationCode,
   generateInviteToken,
   generateTemporaryPassword,
+  getDefaultEnvelopeVisibility,
+  getEffectiveUserPermissions,
   hashInviteVerificationCode,
 } from '../utils/workflow';
+
+export const SEEDED_DEMO_ENVELOPE_IDS = [
+  'env-po-418',
+  'env-hr-109',
+  'env-nda-072',
+  'env-101',
+  'env-102',
+  'env-103',
+] as const;
+export const SEEDED_DEMO_REFERENCE_NUMBERS = [
+  'PO-2026-0418',
+  'HR-2026-0109',
+  'LEG-2026-0072',
+] as const;
+export const SEEDED_DEMO_MEMBER_IDS = [
+  'mem-khalid',
+  'mem-sara',
+  'mem-fahad',
+  'mem-noura',
+  'mem-reema',
+  'mem-salman',
+  'mem-abdullah',
+  'mem-turki',
+  'mem-faisal',
+  'mem-yasser',
+] as const;
+const SEEDED_DEMO_VERIFICATION_CODES = [
+  'WTHQ-PO0418',
+  'WTHQ-HR0109',
+  'WTHQ-LG0072',
+  'WTHQ-PO20260418',
+  'WTHQ-HR20260109',
+  'WTHQ-LEG20260072',
+] as const;
+export const SEEDED_DEMO_WA_LOG_IDS = ['wa-log-1', 'wa-log-2', 'wa-1', 'wa-2'] as const;
+
+const SEEDED_DEMO_ID_SET = new Set<string>(SEEDED_DEMO_ENVELOPE_IDS);
+const SEEDED_DEMO_REF_SET = new Set<string>(SEEDED_DEMO_REFERENCE_NUMBERS);
+const SEEDED_DEMO_WA_SET = new Set<string>(SEEDED_DEMO_WA_LOG_IDS);
+
+export function isSeededDemoEnvelope(env: Pick<Envelope, 'id' | 'referenceNumber'>): boolean {
+  return SEEDED_DEMO_ID_SET.has(env.id) || SEEDED_DEMO_REF_SET.has(env.referenceNumber);
+}
 
 function tsToIso(val: unknown): string {
   if (val instanceof Timestamp) return val.toDate().toISOString();
@@ -87,6 +128,7 @@ export async function bootstrapSignedInUser(fbUser: FirebaseUser): Promise<UserP
   const uid = fbUser.uid;
   const email = fbUser.email || '';
   const isBootstrapped = email.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase();
+  const isPasswordUser = fbUser.providerData.some((p) => p.providerId === 'password');
 
   const userRef = doc(db, 'users', uid);
   let snap;
@@ -99,6 +141,13 @@ export async function bootstrapSignedInUser(fbUser: FirebaseUser): Promise<UserP
   let profile: UserProfile;
   if (snap.exists()) {
     const d = snap.data();
+    const effectiveRole = isBootstrapped ? 'admin' : d.role || 'employee';
+    const requiresPasswordChange =
+      d.mustChangePassword === true ||
+      (isPasswordUser &&
+        effectiveRole !== 'admin' &&
+        d.mustChangePassword === undefined &&
+        !d.passwordChangedAt);
     profile = {
       uid: d.uid,
       orgId: d.orgId || ORG_ID,
@@ -109,10 +158,28 @@ export async function bootstrapSignedInUser(fbUser: FirebaseUser): Promise<UserP
       employeeNumber: d.employeeNumber,
       departmentId: d.departmentId || 'dept-ops',
       departmentName: d.departmentName || 'العمليات وتقنية المعلومات',
-      role: isBootstrapped ? 'admin' : d.role || 'employee',
-      canManageMembers: isBootstrapped ? true : Boolean(d.canManageMembers),
+      role: effectiveRole,
+      envelopeVisibility:
+        effectiveRole === 'admin'
+          ? 'all'
+          : d.envelopeVisibility || getDefaultEnvelopeVisibility(effectiveRole),
+      canCreateEnvelopes:
+        effectiveRole === 'admin' ? true : d.canCreateEnvelopes !== false,
+      canManageTemplates:
+        effectiveRole === 'admin'
+          ? true
+          : typeof d.canManageTemplates === 'boolean'
+          ? d.canManageTemplates
+          : effectiveRole === 'manager' || effectiveRole === 'supervisor',
+      canManageWorkflows:
+        effectiveRole === 'admin'
+          ? true
+          : typeof d.canManageWorkflows === 'boolean'
+          ? d.canManageWorkflows
+          : effectiveRole === 'manager' || effectiveRole === 'supervisor',
+      canManageMembers: effectiveRole === 'admin' ? true : Boolean(d.canManageMembers),
       accountStatus: d.accountStatus || 'active',
-      mustChangePassword: Boolean(d.mustChangePassword),
+      mustChangePassword: requiresPasswordChange,
       passwordChangedAt: d.passwordChangedAt,
       inviteToken: d.inviteToken,
       signatureDeclarationAcceptedAt: d.signatureDeclarationAcceptedAt,
@@ -143,6 +210,10 @@ export async function bootstrapSignedInUser(fbUser: FirebaseUser): Promise<UserP
       departmentId: 'dept-ops',
       departmentName: 'العمليات وتقنية المعلومات',
       role: 'admin',
+      envelopeVisibility: 'all',
+      canCreateEnvelopes: true,
+      canManageTemplates: true,
+      canManageWorkflows: true,
       canManageMembers: true,
       accountStatus: 'active',
       mustChangePassword: false,
@@ -165,6 +236,10 @@ export async function bootstrapSignedInUser(fbUser: FirebaseUser): Promise<UserP
           departmentId: 'dept-ops',
           departmentName: 'العمليات وتقنية المعلومات',
           role: 'admin',
+          envelopeVisibility: 'all',
+          canCreateEnvelopes: true,
+          canManageTemplates: true,
+          canManageWorkflows: true,
           canManageMembers: true,
           accountStatus: 'active',
           mustChangePassword: false,
@@ -186,6 +261,10 @@ export async function bootstrapSignedInUser(fbUser: FirebaseUser): Promise<UserP
       departmentId: 'dept-ops',
       departmentName: 'العمليات وتقنية المعلومات',
       role: 'admin',
+      envelopeVisibility: 'all',
+      canCreateEnvelopes: true,
+      canManageTemplates: true,
+      canManageWorkflows: true,
       canManageMembers: true,
       accountStatus: 'active',
       mustChangePassword: false,
@@ -196,18 +275,17 @@ export async function bootstrapSignedInUser(fbUser: FirebaseUser): Promise<UserP
     };
   }
 
-  // If admin and departments collection is empty, seed starter corporate data once;
-  // otherwise ensure the Financial Commitment tabular template & workflow assets exist.
+  // If admin: seed corporate reference assets ONCE if empty (never demo envelopes or fake members),
+  // and purge any legacy seeded demo transactions without resurrecting items deleted by admin.
   if (profile.role === 'admin') {
     try {
       const deptSnap = await getDocs(
         query(collection(db, 'departments'), where('orgId', '==', ORG_ID))
       );
       if (deptSnap.empty) {
-        await seedInitialCloudWorkspace(uid, profile.name);
-      } else {
-        await ensureFinancialCommitmentAssetsCloud(uid);
+        await seedInitialCloudWorkspace(uid);
       }
+      await cleanupSeededDemoTransactionsCloud();
     } catch (err) {
       console.warn('Skipping initial workspace check:', err);
     }
@@ -216,90 +294,7 @@ export async function bootstrapSignedInUser(fbUser: FirebaseUser): Promise<UserP
   return profile;
 }
 
-async function ensureFinancialCommitmentAssetsCloud(adminUid: string): Promise<void> {
-  const batch = writeBatch(db);
-  let hasWrites = false;
-
-  for (const memberId of ['mem-salman', 'mem-abdullah']) {
-    const member = INITIAL_DIRECTORY.find((m) => m.memberId === memberId);
-    if (!member) continue;
-    const snap = await getDoc(doc(db, 'directory', memberId));
-    if (!snap.exists()) {
-      batch.set(
-        doc(db, 'directory', member.memberId),
-        stripUndefined({
-          memberId: member.memberId,
-          orgId: ORG_ID,
-          name: member.name,
-          roleTitle: member.roleTitle,
-          departmentId: member.departmentId,
-          departmentName: member.departmentName,
-          role: member.role,
-          signatureStatus: member.signatureStatus,
-          approvedSignatureUrl: member.approvedSignatureUrl,
-          delegationActive: Boolean(member.delegationActive),
-          updatedAt: serverTimestamp(),
-        })
-      );
-      hasWrites = true;
-    }
-  }
-
-  const wf = DEFAULT_FINANCIAL_COMMITMENT_WORKFLOW;
-  const wfSnap = await getDoc(doc(db, 'approvalWorkflows', wf.id));
-  if (!wfSnap.exists()) {
-    batch.set(
-      doc(db, 'approvalWorkflows', wf.id),
-      stripUndefined({
-        id: wf.id,
-        orgId: ORG_ID,
-        name: wf.name,
-        departmentId: wf.departmentId,
-        departmentName: wf.departmentName,
-        description: wf.description,
-        enforceSequence: wf.enforceSequence,
-        steps: wf.steps,
-        createdByUid: adminUid,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      })
-    );
-    hasWrites = true;
-  }
-
-  const tpl = DEFAULT_FINANCIAL_COMMITMENT_TEMPLATE;
-  const tplSnap = await getDoc(doc(db, 'templates', tpl.id));
-  if (!tplSnap.exists()) {
-    batch.set(
-      doc(db, 'templates', tpl.id),
-      stripUndefined({
-        id: tpl.id,
-        orgId: ORG_ID,
-        title: tpl.title,
-        category: tpl.category,
-        description: tpl.description,
-        refCode: tpl.refCode,
-        companyName: tpl.companyName,
-        sourceType: tpl.sourceType,
-        layoutType: tpl.layoutType,
-        defaultWorkflowId: tpl.defaultWorkflowId,
-        tabularConfig: tpl.tabularConfig,
-        variables: tpl.variables,
-        sections: tpl.sections,
-        footerNote: tpl.footerNote,
-        createdByUid: adminUid,
-        updatedAt: serverTimestamp(),
-      })
-    );
-    hasWrites = true;
-  }
-
-  if (hasWrites) {
-    await batch.commit();
-  }
-}
-
-async function seedInitialCloudWorkspace(adminUid: string, adminName: string): Promise<void> {
+async function seedInitialCloudWorkspace(adminUid: string): Promise<void> {
   const batch = writeBatch(db);
   for (const d of INITIAL_DEPARTMENTS) {
     batch.set(
@@ -312,25 +307,6 @@ async function seedInitialCloudWorkspace(adminUid: string, adminName: string): P
         managerName: d.managerName,
         description: d.description,
         createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      })
-    );
-  }
-  for (const m of INITIAL_DIRECTORY) {
-    if (m.memberId === 'mem-admin') continue;
-    batch.set(
-      doc(db, 'directory', m.memberId),
-      stripUndefined({
-        memberId: m.memberId,
-        orgId: ORG_ID,
-        name: m.name,
-        roleTitle: m.roleTitle,
-        departmentId: m.departmentId,
-        departmentName: m.departmentName,
-        role: m.role,
-        signatureStatus: m.signatureStatus,
-        approvedSignatureUrl: m.approvedSignatureUrl,
-        delegationActive: Boolean(m.delegationActive),
         updatedAt: serverTimestamp(),
       })
     );
@@ -393,28 +369,86 @@ async function seedInitialCloudWorkspace(adminUid: string, adminName: string): P
       })
     );
   }
-  for (const sr of INITIAL_SIGNATURE_REQUESTS) {
-    // Only seed pending demo request if admin creates it? Note rules require incoming().userId == request.auth.uid on create!
-    // So skip seeding foreign user's signature request on cloud; real users submit their own.
-    void sr;
-  }
   await batch.commit();
+  // Production workspaces start clean with ZERO demo envelopes and ZERO placeholder members!
+}
 
-  // Seed sample envelopes with pages subcollection + public verification record
-  for (const env of INITIAL_ENVELOPES) {
-    await saveEnvelopeCloud(
-      { ...env, createdByUid: adminUid, createdBy: adminName },
-      true
+/**
+ * Purges any legacy seeded demo envelopes (`env-101`, `env-102`, `env-103`), their pages
+ * subcollections, their public verification docs, and seeded demo WhatsApp logs (`wa-1`, `wa-2`)
+ * from live Firestore so production workspaces contain only real corporate transactions.
+ */
+export async function cleanupSeededDemoTransactionsCloud(): Promise<number> {
+  let deletedCount = 0;
+  const targetIds = new Set<string>(SEEDED_DEMO_ENVELOPE_IDS);
+  const targetVerCodes = new Set<string>(SEEDED_DEMO_VERIFICATION_CODES);
+
+  // Also detect any demo envelopes saved under any other doc ID matching the 3 seeded reference numbers
+  try {
+    const orgEnvSnap = await getDocs(
+      query(collection(db, 'envelopes'), where('orgId', '==', ORG_ID))
     );
+    for (const d of orgEnvSnap.docs) {
+      const data = d.data();
+      const refNum = typeof data.referenceNumber === 'string' ? data.referenceNumber : '';
+      if (SEEDED_DEMO_ID_SET.has(d.id) || SEEDED_DEMO_REF_SET.has(refNum)) {
+        targetIds.add(d.id);
+        if (typeof data.verificationCode === 'string' && data.verificationCode) {
+          targetVerCodes.add(data.verificationCode);
+        }
+      }
+    }
+  } catch {
+    // Ignore if non-admin or unavailable
   }
+
+  for (const envId of targetIds) {
+    try {
+      const envRef = doc(db, 'envelopes', envId);
+      const envSnap = await getDoc(envRef);
+      if (envSnap.exists()) {
+        const pagesSnap = await getDocs(collection(db, 'envelopes', envId, 'pages'));
+        for (const p of pagesSnap.docs) {
+          await deleteDoc(p.ref);
+        }
+        await deleteDoc(envRef);
+        deletedCount += 1;
+      }
+    } catch {
+      // Ignore if already deleted or inaccessible
+    }
+  }
+  for (const code of targetVerCodes) {
+    await deleteDoc(doc(db, 'verifications', code)).catch(() => undefined);
+  }
+  for (const logId of SEEDED_DEMO_WA_LOG_IDS) {
+    await deleteDoc(doc(db, 'whatsappLogs', logId)).catch(() => undefined);
+  }
+  return deletedCount;
 }
 
 export async function saveEnvelopeCloud(
   envelope: Envelope,
   isNew: boolean,
-  syncPages = false
+  syncPages = false,
+  directory: DirectoryMember[] = [],
+  creatorDepartmentId?: string
 ): Promise<void> {
   const envRef = doc(db, 'envelopes', envelope.id);
+  const computedAccess = computeEnvelopeAccessIndex(envelope, directory, creatorDepartmentId);
+  const participantUids =
+    directory.length > 0
+      ? computedAccess.participantUids
+      : Array.from(
+          new Set([...(envelope.participantUids || []), ...computedAccess.participantUids])
+        ).slice(0, 25);
+  const departmentIds =
+    directory.length > 0
+      ? computedAccess.departmentIds
+      : Array.from(
+          new Set([...(envelope.departmentIds || []), ...computedAccess.departmentIds])
+        ).slice(0, 12);
+
   const payload = stripUndefined({
     id: envelope.id,
     orgId: ORG_ID,
@@ -432,7 +466,9 @@ export async function saveEnvelopeCloud(
     returnReason: envelope.returnReason,
     createdByUid: envelope.createdByUid,
     createdBy: envelope.createdBy,
-    pageCount: Math.max(1, envelope.pages.length),
+    ...(isNew || envelope.pages.length > 0 ? { pageCount: Math.max(1, envelope.pages.length) } : {}),
+    departmentIds,
+    participantUids,
     signers: envelope.signers,
     fields: envelope.fields,
     notes: envelope.notes,
@@ -479,17 +515,38 @@ export async function saveEnvelopeCloud(
   }
 }
 
-export async function deleteDraftEnvelopeCloud(envelope: Envelope): Promise<void> {
+export async function syncEnvelopeAccessIndexCloud(
+  envelopeId: string,
+  participantUids: string[],
+  departmentIds: string[]
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'envelopes', envelopeId), {
+      participantUids: participantUids.slice(0, 25),
+      departmentIds: departmentIds.slice(0, 12),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    console.warn(`syncEnvelopeAccessIndexCloud skipped for ${envelopeId}:`, err);
+  }
+}
+
+export async function deleteEnvelopeCloud(envelope: Envelope, isAdmin = false): Promise<void> {
   try {
     const pagesSnap = await getDocs(collection(db, 'envelopes', envelope.id, 'pages'));
     for (const p of pagesSnap.docs) {
       await deleteDoc(p.ref);
     }
     await deleteDoc(doc(db, 'envelopes', envelope.id));
+    if (isAdmin && envelope.verificationCode) {
+      await deleteDoc(doc(db, 'verifications', envelope.verificationCode)).catch(() => undefined);
+    }
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `envelopes/${envelope.id}`);
   }
 }
+
+export const deleteDraftEnvelopeCloud = deleteEnvelopeCloud;
 
 export async function loadEnvelopePagesCloud(envelopeId: string): Promise<DocumentPage[]> {
   try {
@@ -761,9 +818,40 @@ export async function deleteDepartmentCloud(deptId: string): Promise<void> {
   }
 }
 
+export async function updateOwnPhoneCloud(uid: string, phone: string): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'users', uid), {
+      phone: phone.trim(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `users/${uid}`);
+  }
+}
+
+export async function recordOwnPasswordChangedCloud(user: UserProfile): Promise<string> {
+  if (user.mustChangePassword) {
+    return completeMandatoryPasswordChangeCloud(user);
+  }
+  const nowIso = new Date().toISOString();
+  try {
+    await updateDoc(doc(db, 'users', user.uid), {
+      passwordChangedAt: nowIso,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `users/${user.uid}`);
+  }
+  return nowIso;
+}
+
 export async function saveDirectoryMemberCloud(member: DirectoryMember, isNew: boolean): Promise<void> {
   try {
     const ref = doc(db, 'directory', member.memberId);
+    const effectiveVisibility =
+      member.role === 'admin'
+        ? 'all'
+        : member.envelopeVisibility || getDefaultEnvelopeVisibility(member.role);
     const payload = stripUndefined({
       memberId: member.memberId,
       orgId: ORG_ID,
@@ -774,7 +862,21 @@ export async function saveDirectoryMemberCloud(member: DirectoryMember, isNew: b
       departmentId: member.departmentId,
       departmentName: member.departmentName,
       role: member.role,
-      canManageMembers: Boolean(member.canManageMembers),
+      envelopeVisibility: effectiveVisibility,
+      canCreateEnvelopes: member.role === 'admin' ? true : member.canCreateEnvelopes !== false,
+      canManageTemplates:
+        member.role === 'admin'
+          ? true
+          : typeof member.canManageTemplates === 'boolean'
+          ? member.canManageTemplates
+          : member.role === 'manager' || member.role === 'supervisor',
+      canManageWorkflows:
+        member.role === 'admin'
+          ? true
+          : typeof member.canManageWorkflows === 'boolean'
+          ? member.canManageWorkflows
+          : member.role === 'manager' || member.role === 'supervisor',
+      canManageMembers: member.role === 'admin' ? true : Boolean(member.canManageMembers),
       accountStatus: member.accountStatus || 'active',
       mustChangePassword: member.mustChangePassword,
       signatureStatus: member.signatureStatus,
@@ -791,15 +893,31 @@ export async function saveDirectoryMemberCloud(member: DirectoryMember, isNew: b
     } else {
       await updateDoc(ref, payload);
     }
-    // Sync role/department/accountStatus/canManageMembers to users doc if linked
-    if (member.uid) {
-      const userSnap = await getDoc(doc(db, 'users', member.uid));
+    // Sync role, permissions, department, accountStatus, & mustChangePassword to users doc if linked
+    const linkedUid = member.uid || (member.memberId && !member.memberId.startsWith('mem-') ? member.memberId : undefined);
+    if (linkedUid) {
+      const userSnap = await getDoc(doc(db, 'users', linkedUid));
       if (userSnap.exists()) {
         await updateDoc(
-          doc(db, 'users', member.uid),
+          doc(db, 'users', linkedUid),
           stripUndefined({
             role: member.role,
-            canManageMembers: Boolean(member.canManageMembers),
+            envelopeVisibility: effectiveVisibility,
+            canCreateEnvelopes: member.role === 'admin' ? true : member.canCreateEnvelopes !== false,
+            canManageTemplates:
+              member.role === 'admin'
+                ? true
+                : typeof member.canManageTemplates === 'boolean'
+                ? member.canManageTemplates
+                : member.role === 'manager' || member.role === 'supervisor',
+            canManageWorkflows:
+              member.role === 'admin'
+                ? true
+                : typeof member.canManageWorkflows === 'boolean'
+                ? member.canManageWorkflows
+                : member.role === 'manager' || member.role === 'supervisor',
+            canManageMembers: member.role === 'admin' ? true : Boolean(member.canManageMembers),
+            mustChangePassword: member.mustChangePassword,
             roleTitle: member.roleTitle,
             departmentId: member.departmentId,
             departmentName: member.departmentName,
@@ -809,8 +927,8 @@ export async function saveDirectoryMemberCloud(member: DirectoryMember, isNew: b
         );
       }
       if (member.role === 'admin') {
-        await setDoc(doc(db, 'admins', member.uid), {
-          uid: member.uid,
+        await setDoc(doc(db, 'admins', linkedUid), {
+          uid: linkedUid,
           grantedAt: serverTimestamp(),
         });
       }
@@ -834,6 +952,10 @@ export async function provisionDirectMemberAccountCloud(params: {
   departmentId: string;
   departmentName: string;
   role: DirectoryMember['role'];
+  envelopeVisibility?: DirectoryMember['envelopeVisibility'];
+  canCreateEnvelopes?: boolean;
+  canManageTemplates?: boolean;
+  canManageWorkflows?: boolean;
   canManageMembers?: boolean;
   phone: string;
   email: string;
@@ -849,6 +971,16 @@ export async function provisionDirectMemberAccountCloud(params: {
   const assignedRole =
     !isCreatorAdmin && params.role === 'admin' ? 'manager' : params.role;
   const assignedCanManage = isCreatorAdmin ? Boolean(params.canManageMembers) : false;
+  const defaultVis = getDefaultEnvelopeVisibility(assignedRole);
+  const requestedVis = params.envelopeVisibility || defaultVis;
+  const assignedVisibility =
+    !isCreatorAdmin && requestedVis === 'all' ? 'department' : assignedRole === 'admin' ? 'all' : requestedVis;
+  const assignedCanCreate = params.canCreateEnvelopes !== false;
+  const isLeaderRole = assignedRole === 'admin' || assignedRole === 'manager' || assignedRole === 'supervisor';
+  const assignedCanTemplates =
+    typeof params.canManageTemplates === 'boolean' ? params.canManageTemplates : isLeaderRole;
+  const assignedCanWorkflows =
+    typeof params.canManageWorkflows === 'boolean' ? params.canManageWorkflows : isLeaderRole;
 
   // Step 1: Create the actual Firebase Auth Email/Password user via secondary app
   const newUid = await provisionAuthUserWithSecondaryApp(email, tempPassword);
@@ -870,6 +1002,10 @@ export async function provisionDirectMemberAccountCloud(params: {
         departmentId: params.departmentId,
         departmentName: params.departmentName,
         role: assignedRole,
+        envelopeVisibility: assignedVisibility,
+        canCreateEnvelopes: assignedCanCreate,
+        canManageTemplates: assignedCanTemplates,
+        canManageWorkflows: assignedCanWorkflows,
         canManageMembers: assignedCanManage,
         accountStatus: 'active',
         mustChangePassword: true,
@@ -892,6 +1028,10 @@ export async function provisionDirectMemberAccountCloud(params: {
         departmentId: params.departmentId,
         departmentName: params.departmentName,
         role: assignedRole,
+        envelopeVisibility: assignedVisibility,
+        canCreateEnvelopes: assignedCanCreate,
+        canManageTemplates: assignedCanTemplates,
+        canManageWorkflows: assignedCanWorkflows,
         canManageMembers: assignedCanManage,
         accountStatus: 'active',
         mustChangePassword: true,
@@ -938,6 +1078,10 @@ export async function provisionDirectMemberAccountCloud(params: {
       departmentId: params.departmentId,
       departmentName: params.departmentName,
       role: assignedRole,
+      envelopeVisibility: assignedVisibility,
+      canCreateEnvelopes: assignedCanCreate,
+      canManageTemplates: assignedCanTemplates,
+      canManageWorkflows: assignedCanWorkflows,
       canManageMembers: assignedCanManage,
       accountStatus: 'active',
       mustChangePassword: true,
@@ -973,7 +1117,7 @@ export async function completeMandatoryPasswordChangeCloud(user: UserProfile): P
     });
     const dirRef = doc(db, 'directory', user.uid);
     const dirSnap = await getDoc(dirRef);
-    if (dirSnap.exists() && dirSnap.data()?.mustChangePassword === true) {
+    if (dirSnap.exists() && dirSnap.data()?.mustChangePassword !== false) {
       await updateDoc(dirRef, {
         mustChangePassword: false,
         updatedAt: serverTimestamp(),
@@ -983,7 +1127,7 @@ export async function completeMandatoryPasswordChangeCloud(user: UserProfile): P
         query(collection(db, 'directory'), where('orgId', '==', ORG_ID), where('uid', '==', user.uid))
       );
       for (const d of linkedSnap.docs) {
-        if (d.data()?.mustChangePassword === true) {
+        if (d.data()?.mustChangePassword !== false) {
           await updateDoc(d.ref, {
             mustChangePassword: false,
             updatedAt: serverTimestamp(),
@@ -1411,6 +1555,70 @@ export async function saveTemplateCloud(tpl: WordTemplate, uid: string): Promise
   }
 }
 
+export async function deleteTemplateCloud(templateId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'templates', templateId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `templates/${templateId}`);
+  }
+}
+
+export async function deleteDirectoryMemberCloud(
+  member: Pick<DirectoryMember, 'memberId' | 'uid'>,
+  adminUid: string
+): Promise<void> {
+  if (member.memberId === adminUid || (member.uid && member.uid === adminUid)) {
+    throw new Error('لا يمكن حذف حساب مدير النظام الحالي.');
+  }
+  try {
+    await deleteDoc(doc(db, 'directory', member.memberId));
+    await deleteDoc(doc(db, 'memberInvitesAdmin', member.memberId)).catch(() => undefined);
+    if (member.uid && member.uid !== adminUid) {
+      await deleteDoc(doc(db, 'users', member.uid)).catch(() => undefined);
+      await deleteDoc(doc(db, 'admins', member.uid)).catch(() => undefined);
+    }
+    const targetUserIds = Array.from(
+      new Set([member.uid, member.memberId].filter((v): v is string => Boolean(v)))
+    );
+    for (const targetUid of targetUserIds) {
+      try {
+        const reqSnap = await getDocs(
+          query(collection(db, 'signatureRequests'), where('userId', '==', targetUid))
+        );
+        for (const reqDoc of reqSnap.docs) {
+          await deleteDoc(reqDoc.ref).catch(() => undefined);
+        }
+      } catch {
+        // Ignore if none found
+      }
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `directory/${member.memberId}`);
+  }
+}
+
+export async function cleanupSeededDemoMembersCloud(adminUid: string): Promise<number> {
+  let deletedCount = 0;
+  for (const memberId of SEEDED_DEMO_MEMBER_IDS) {
+    if (memberId === adminUid) continue;
+    try {
+      const ref = doc(db, 'directory', memberId);
+      const snap = await getDoc(ref);
+      if (snap.exists()) {
+        const data = snap.data();
+        await deleteDirectoryMemberCloud(
+          { memberId, uid: typeof data.uid === 'string' ? data.uid : undefined },
+          adminUid
+        );
+        deletedCount += 1;
+      }
+    } catch {
+      // Ignore if already deleted
+    }
+  }
+  return deletedCount;
+}
+
 export async function saveWhatsAppLogCloud(log: WhatsAppLog, uid: string): Promise<void> {
   try {
     await setDoc(
@@ -1434,8 +1642,23 @@ export async function saveWhatsAppLogCloud(log: WhatsAppLog, uid: string): Promi
   }
 }
 
+export async function deleteWhatsAppLogCloud(logId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'whatsappLogs', logId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `whatsappLogs/${logId}`);
+  }
+}
+
+export async function clearWhatsAppLogsCloud(logIds: string[]): Promise<void> {
+  for (const logId of logIds) {
+    await deleteDoc(doc(db, 'whatsappLogs', logId)).catch(() => undefined);
+  }
+}
+
 /**
- * Subscribes to live Firestore collections for an authenticated user.
+ * Subscribes to live Firestore collections for an authenticated user with strict RBAC scoping
+ * (zero composite indexes needed; every query satisfies firestore.rules natively).
  */
 export function subscribeOrgWorkspace(
   currentUser: UserProfile,
@@ -1450,9 +1673,11 @@ export function subscribeOrgWorkspace(
     onEnvelopes: (items: Envelope[]) => void;
     onWhatsappLogs: (items: WhatsAppLog[]) => void;
     onAdminInviteMeta?: (items: MemberAdminInviteMeta[]) => void;
-  }
+  },
+  options?: { isPasswordUser?: boolean }
 ): () => void {
   const unsubs: Unsubscribe[] = [];
+  const isPasswordUser = Boolean(options?.isPasswordUser);
 
   unsubs.push(
     onSnapshot(
@@ -1460,18 +1685,43 @@ export function subscribeOrgWorkspace(
       (snap) => {
         if (!snap.exists()) return;
         const d = snap.data();
+        const role = d.role || currentUser.role;
+        const requiresPasswordChange =
+          d.mustChangePassword === true ||
+          (isPasswordUser &&
+            role !== 'admin' &&
+            d.mustChangePassword === undefined &&
+            !d.passwordChangedAt);
         callbacks.onUserProfile({
           ...currentUser,
           name: d.name || currentUser.name,
+          email: d.email || currentUser.email,
           phone: d.phone,
           roleTitle: d.roleTitle || currentUser.roleTitle,
           employeeNumber: d.employeeNumber,
           departmentId: d.departmentId || currentUser.departmentId,
           departmentName: d.departmentName || currentUser.departmentName,
-          role: d.role || currentUser.role,
-          canManageMembers: d.role === 'admin' ? true : Boolean(d.canManageMembers),
+          role,
+          envelopeVisibility:
+            role === 'admin'
+              ? 'all'
+              : d.envelopeVisibility || getDefaultEnvelopeVisibility(role),
+          canCreateEnvelopes: role === 'admin' ? true : d.canCreateEnvelopes !== false,
+          canManageTemplates:
+            role === 'admin'
+              ? true
+              : typeof d.canManageTemplates === 'boolean'
+              ? d.canManageTemplates
+              : role === 'manager' || role === 'supervisor',
+          canManageWorkflows:
+            role === 'admin'
+              ? true
+              : typeof d.canManageWorkflows === 'boolean'
+              ? d.canManageWorkflows
+              : role === 'manager' || role === 'supervisor',
+          canManageMembers: role === 'admin' ? true : Boolean(d.canManageMembers),
           accountStatus: d.accountStatus || 'active',
-          mustChangePassword: Boolean(d.mustChangePassword),
+          mustChangePassword: requiresPasswordChange,
           passwordChangedAt: d.passwordChangedAt,
           inviteToken: d.inviteToken,
           signatureDeclarationAcceptedAt: d.signatureDeclarationAcceptedAt,
@@ -1521,6 +1771,7 @@ export function subscribeOrgWorkspace(
         callbacks.onDirectory(
           snap.docs.map((docSnap) => {
             const d = docSnap.data();
+            const role = d.role;
             return {
               memberId: d.memberId,
               orgId: d.orgId,
@@ -1530,8 +1781,25 @@ export function subscribeOrgWorkspace(
               employeeNumber: d.employeeNumber,
               departmentId: d.departmentId,
               departmentName: d.departmentName,
-              role: d.role,
-              canManageMembers: d.role === 'admin' ? true : Boolean(d.canManageMembers),
+              role,
+              envelopeVisibility:
+                role === 'admin'
+                  ? 'all'
+                  : d.envelopeVisibility || getDefaultEnvelopeVisibility(role),
+              canCreateEnvelopes: role === 'admin' ? true : d.canCreateEnvelopes !== false,
+              canManageTemplates:
+                role === 'admin'
+                  ? true
+                  : typeof d.canManageTemplates === 'boolean'
+                  ? d.canManageTemplates
+                  : role === 'manager' || role === 'supervisor',
+              canManageWorkflows:
+                role === 'admin'
+                  ? true
+                  : typeof d.canManageWorkflows === 'boolean'
+                  ? d.canManageWorkflows
+                  : role === 'manager' || role === 'supervisor',
+              canManageMembers: role === 'admin' ? true : Boolean(d.canManageMembers),
               accountStatus: d.accountStatus || 'active',
               mustChangePassword: Boolean(d.mustChangePassword),
               signatureStatus: d.signatureStatus,
@@ -1605,14 +1873,11 @@ export function subscribeOrgWorkspace(
     )
   );
 
+  // Scoped Signature Requests: single-field query for non-admins (no composite index needed)
   const sigReqQuery =
     currentUser.role === 'admin'
       ? query(collection(db, 'signatureRequests'), where('orgId', '==', ORG_ID))
-      : query(
-          collection(db, 'signatureRequests'),
-          where('orgId', '==', ORG_ID),
-          where('userId', '==', currentUser.uid)
-        );
+      : query(collection(db, 'signatureRequests'), where('userId', '==', currentUser.uid));
   unsubs.push(
     onSnapshot(
       sigReqQuery,
@@ -1637,6 +1902,7 @@ export function subscribeOrgWorkspace(
                 updatedAt: tsToIso(d.updatedAt),
               } as SignatureChangeRequest;
             })
+            .filter((item) => item.orgId === ORG_ID)
             .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
         );
       },
@@ -1703,49 +1969,116 @@ export function subscribeOrgWorkspace(
     )
   );
 
-  unsubs.push(
-    onSnapshot(
-      query(collection(db, 'envelopes'), where('orgId', '==', ORG_ID)),
-      (snap) => {
-        const list = snap.docs
-          .map((docSnap) => {
-            const d = docSnap.data();
-            return {
-              id: d.id,
-              orgId: d.orgId,
-              referenceNumber: d.referenceNumber,
-              verificationCode: d.verificationCode,
-              title: d.title,
-              sourceType: d.sourceType,
-              fileName: d.fileName || '',
-              templateId: d.templateId,
-              templateVariables: d.templateVariables,
-              pages: [],
-              status: d.status,
-              enforceSequence: Boolean(d.enforceSequence),
-              slaHours: d.slaHours,
-              dueAt: d.dueAt,
-              returnReason: d.returnReason,
-              createdByUid: d.createdByUid,
-              createdBy: d.createdBy || '',
-              createdAt: tsToIso(d.createdAt),
-              updatedAt: tsToIso(d.updatedAt),
-              signers: d.signers || [],
-              fields: d.fields || [],
-              notes: d.notes || [],
-              events: d.events || [],
-            } as Envelope;
-          })
-          .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-        callbacks.onEnvelopes(list);
-      },
-      (err) => console.error('envelopes listener error:', err)
-    )
-  );
+  // Scoped Envelopes subscription matching user's effective envelopeVisibility (`own` / `department` / `all`)
+  const mapEnvelopeDoc = (d: Record<string, unknown>): Envelope => ({
+    id: String(d.id || ''),
+    orgId: String(d.orgId || ORG_ID),
+    referenceNumber: String(d.referenceNumber || ''),
+    verificationCode: String(d.verificationCode || ''),
+    title: String(d.title || ''),
+    sourceType: (d.sourceType as Envelope['sourceType']) || 'pdf',
+    fileName: String(d.fileName || ''),
+    templateId: d.templateId as string | undefined,
+    templateVariables: d.templateVariables as Record<string, string> | undefined,
+    pages: [],
+    status: (d.status as Envelope['status']) || 'draft',
+    enforceSequence: Boolean(d.enforceSequence),
+    slaHours: d.slaHours as number | undefined,
+    dueAt: d.dueAt as string | undefined,
+    returnReason: d.returnReason as string | undefined,
+    createdByUid: String(d.createdByUid || ''),
+    createdBy: String(d.createdBy || ''),
+    createdAt: tsToIso(d.createdAt),
+    updatedAt: tsToIso(d.updatedAt),
+    departmentIds: Array.isArray(d.departmentIds) ? (d.departmentIds as string[]) : undefined,
+    participantUids: Array.isArray(d.participantUids) ? (d.participantUids as string[]) : undefined,
+    signers: (d.signers as Envelope['signers']) || [],
+    fields: (d.fields as Envelope['fields']) || [],
+    notes: (d.notes as Envelope['notes']) || [],
+    events: (d.events as Envelope['events']) || [],
+  });
 
+  const perms = getEffectiveUserPermissions(currentUser);
+  if (perms.envelopeVisibility === 'all') {
+    unsubs.push(
+      onSnapshot(
+        query(collection(db, 'envelopes'), where('orgId', '==', ORG_ID)),
+        (snap) => {
+          const list = snap.docs
+            .map((docSnap) => mapEnvelopeDoc(docSnap.data()))
+            .filter((env) => !isSeededDemoEnvelope(env))
+            .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+          callbacks.onEnvelopes(list);
+        },
+        (err) => console.error('envelopes listener error:', err)
+      )
+    );
+  } else {
+    // Merge single-field listeners (`created`, `participant`, and optionally `department`) without composite indexes
+    const buckets = new Map<string, Map<string, Envelope>>();
+    const flushMergedEnvelopes = () => {
+      const merged = new Map<string, Envelope>();
+      for (const bucket of buckets.values()) {
+        for (const [id, env] of bucket.entries()) {
+          if (env.orgId === ORG_ID && !isSeededDemoEnvelope(env)) {
+            merged.set(id, env);
+          }
+        }
+      }
+      const list = Array.from(merged.values()).sort((a, b) =>
+        b.updatedAt.localeCompare(a.updatedAt)
+      );
+      callbacks.onEnvelopes(list);
+    };
+
+    const attachEnvelopeBucket = (bucketName: string, q: ReturnType<typeof query>) => {
+      buckets.set(bucketName, new Map());
+      unsubs.push(
+        onSnapshot(
+          q,
+          (snap) => {
+            const nextMap = new Map<string, Envelope>();
+            for (const docSnap of snap.docs) {
+              const env = mapEnvelopeDoc(docSnap.data() as Record<string, unknown>);
+              if (!isSeededDemoEnvelope(env)) {
+                nextMap.set(env.id, env);
+              }
+            }
+            buckets.set(bucketName, nextMap);
+            flushMergedEnvelopes();
+          },
+          (err) => console.error(`envelopes (${bucketName}) listener error:`, err)
+        )
+      );
+    };
+
+    attachEnvelopeBucket(
+      'created',
+      query(collection(db, 'envelopes'), where('createdByUid', '==', currentUser.uid))
+    );
+    attachEnvelopeBucket(
+      'participant',
+      query(collection(db, 'envelopes'), where('participantUids', 'array-contains', currentUser.uid))
+    );
+    if (perms.envelopeVisibility === 'department' && currentUser.departmentId) {
+      attachEnvelopeBucket(
+        'department',
+        query(
+          collection(db, 'envelopes'),
+          where('departmentIds', 'array-contains', currentUser.departmentId)
+        )
+      );
+    }
+  }
+
+  // Scoped WhatsApp Logs: Admin sees org logs; regular users see only their own sent logs
+  const waQuery =
+    currentUser.role === 'admin'
+      ? query(collection(db, 'whatsappLogs'), where('orgId', '==', ORG_ID))
+      : query(collection(db, 'whatsappLogs'), where('createdByUid', '==', currentUser.uid));
   unsubs.push(
     onSnapshot(
-      query(collection(db, 'whatsappLogs'), where('orgId', '==', ORG_ID)),
+      waQuery,
       (snap) => {
         callbacks.onWhatsappLogs(
           snap.docs
@@ -1766,6 +2099,7 @@ export function subscribeOrgWorkspace(
                 timestamp: tsToIso(d.timestamp),
               } as WhatsAppLog;
             })
+            .filter((item) => item.orgId === ORG_ID && !SEEDED_DEMO_WA_SET.has(item.id))
             .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
         );
       },

@@ -20,12 +20,15 @@ import {
   computeSlaStatus,
   formatArabicDateTime,
   getActiveSigner,
-  getRoleCapabilities,
+  getEffectiveUserPermissions,
+  getEnvelopeVisibilityLabel,
+  normalizePersonName,
 } from '../utils/workflow';
 
 interface DashboardViewProps {
   envelopes: Envelope[];
   currentUser: UserProfile;
+  canCreateEnvelopes?: boolean;
   pendingSignatureCount?: number;
   onOpenSignatureApprovals?: () => void;
   onCreateNew: () => void;
@@ -33,6 +36,7 @@ interface DashboardViewProps {
   onOpenAudit: (envelope: Envelope) => void;
   onOpenWhatsApp: (envelope: Envelope, signerId?: string) => void;
   onDeleteDraft: (envelope: Envelope) => void;
+  onBulkDeleteEnvelopes?: (envelopes: Envelope[]) => Promise<void> | void;
   onOpenVerify: (verificationCode: string) => void;
 }
 
@@ -66,9 +70,42 @@ function sourceTypeLabel(source: Envelope['sourceType']): string {
   }
 }
 
+function getMyTurnHint(
+  env: Envelope,
+  currentUser: UserProfile,
+  activeSigner: ReturnType<typeof getActiveSigner>
+): { label: string; colorClass: string } | null {
+  if (env.status !== 'in_progress') return null;
+  const myNormName = normalizePersonName(currentUser.name);
+  const mySigner = env.signers.find(
+    (s) =>
+      s.memberId === currentUser.uid ||
+      s.signedByDelegateMemberId === currentUser.uid ||
+      (myNormName.length >= 2 && normalizePersonName(s.name) === myNormName)
+  );
+  if (!mySigner) return null;
+  if (mySigner.role === 'cc') {
+    return { label: 'طرف للاطلاع', colorClass: 'text-slate-500' };
+  }
+  if (mySigner.status === 'signed') {
+    return { label: 'أتممت توقيعك ✓', colorClass: 'text-emerald-700 font-semibold' };
+  }
+  if (activeSigner && activeSigner.id === mySigner.id) {
+    return { label: 'حان دورك للتوقيع', colorClass: 'text-[#0F766E] font-bold' };
+  }
+  if (!env.enforceSequence && mySigner.status === 'active') {
+    return { label: 'متاح لتوقيعك الآن', colorClass: 'text-[#0F766E] font-bold' };
+  }
+  return {
+    label: `دورك #${mySigner.order} · بانتظار الدور الحالي`,
+    colorClass: 'text-amber-700 font-medium',
+  };
+}
+
 export function DashboardView({
   envelopes,
   currentUser,
+  canCreateEnvelopes = true,
   pendingSignatureCount = 0,
   onOpenSignatureApprovals,
   onCreateNew,
@@ -76,15 +113,21 @@ export function DashboardView({
   onOpenAudit,
   onOpenWhatsApp,
   onDeleteDraft,
+  onBulkDeleteEnvelopes,
   onOpenVerify,
 }: DashboardViewProps) {
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | EnvelopeStatus>('all');
   const [departmentOnly, setDepartmentOnly] = useState(false);
   const [confirmDeleteEnv, setConfirmDeleteEnv] = useState<Envelope | null>(null);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
+  const [bulkDeleting, setBulkDeleting] = useState(false);
 
-  const roleCaps = useMemo(() => getRoleCapabilities(currentUser.role), [currentUser.role]);
-  const showDeptScopeToggle = roleCaps.canTrackDepartment && currentUser.role !== 'admin';
+  const isAdmin = currentUser.role === 'admin';
+  const effectivePerms = useMemo(() => getEffectiveUserPermissions(currentUser), [currentUser]);
+  const showDeptScopeToggle =
+    effectivePerms.envelopeVisibility === 'all' && !isAdmin;
 
   const stats = useMemo(() => {
     const total = envelopes.length;
@@ -126,17 +169,25 @@ export function DashboardView({
             المعاملات وملفات التوقيع
           </h1>
           <p className="text-xs sm:text-sm text-slate-500 mt-1">
-            متابعة تسلسل التوقيعات الثابتة، مهل الإنجاز (SLA)، التحقق عبر QR، وإشعارات الواتساب.
+            نطاق العرض:{' '}
+            <span data-testid="dashboard-visibility-scope" className="font-semibold text-[#0F766E]">
+              {effectivePerms.envelopeVisibility === 'department' && currentUser.departmentName
+                ? `معاملات ${currentUser.departmentName} فقط`
+                : getEnvelopeVisibilityLabel(effectivePerms.envelopeVisibility)}
+            </span>
+            {' · '}متابعة التوقيعات الثابتة، مهل الإنجاز (SLA)، والتحقق عبر QR.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={onCreateNew}
-          className="inline-flex items-center gap-2 rounded-lg bg-[#0F766E] px-4 py-2.5 text-xs sm:text-sm font-semibold text-white hover:bg-[#0D5C56] transition-colors cursor-pointer whitespace-nowrap"
-        >
-          <Plus className="h-4 w-4" />
-          <span>رفع ملف أو اختيار قالب</span>
-        </button>
+        {canCreateEnvelopes && (
+          <button
+            type="button"
+            onClick={onCreateNew}
+            className="inline-flex items-center gap-2 rounded-lg bg-[#0F766E] px-4 py-2.5 text-xs sm:text-sm font-semibold text-white hover:bg-[#0D5C56] transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <Plus className="h-4 w-4" />
+            <span>رفع ملف أو اختيار قالب</span>
+          </button>
+        )}
       </div>
 
       {/* Prominent Pending Signature Approval Alert Banner for Full Admin */}
@@ -265,6 +316,33 @@ export function DashboardView({
           </div>
         </div>
 
+        {/* System Admin Bulk Delete Selection Bar */}
+        {isAdmin && onBulkDeleteEnvelopes && selectedIds.length > 0 && (
+          <div className="px-4 py-2.5 border-b border-rose-200 bg-rose-50/70 flex flex-wrap items-center justify-between gap-3">
+            <span className="text-xs font-semibold text-rose-900">
+              تم تحديد <span className="font-mono tabular-nums">{selectedIds.length}</span> معاملة
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setSelectedIds([])}
+                className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                إلغاء التحديد
+              </button>
+              <button
+                type="button"
+                data-testid="bulk-delete-envelopes-btn"
+                onClick={() => setConfirmBulkDelete(true)}
+                className="inline-flex items-center gap-1 rounded-md bg-rose-600 hover:bg-rose-700 px-3 py-1 text-[11px] font-semibold text-white cursor-pointer"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>حذف المحدد ({selectedIds.length})</span>
+              </button>
+            </div>
+          </div>
+        )}
+
         {filtered.length === 0 ? (
           <div className="px-6 py-16 text-center space-y-3">
             <FileText className="h-10 w-10 text-slate-300 mx-auto" />
@@ -272,16 +350,20 @@ export function DashboardView({
               لا توجد معاملات مطابقة لمعايير البحث
             </div>
             <p className="text-xs text-slate-500">
-              يمكنك إنشاء معاملة جديدة برفع ملف PDF أو صورة أو اختيار أحد قوالب وورد الجاهزة.
+              {canCreateEnvelopes
+                ? 'يمكنك إنشاء معاملة جديدة برفع ملف PDF أو صورة أو اختيار أحد قوالب وورد الجاهزة.'
+                : 'ستظهر هنا أي معاملات يتم توجيهها لك للتوقيع أو للاطلاع فور إرسالها.'}
             </p>
-            <button
-              type="button"
-              onClick={onCreateNew}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F766E] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0D5C56] cursor-pointer"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              <span>إنشاء معاملة جديدة</span>
-            </button>
+            {canCreateEnvelopes && (
+              <button
+                type="button"
+                onClick={onCreateNew}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F766E] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0D5C56] cursor-pointer"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>إنشاء معاملة جديدة</span>
+              </button>
+            )}
           </div>
         ) : (
           <>
@@ -291,6 +373,7 @@ export function DashboardView({
                 const st = statusMeta(env.status);
                 const progress = computeEnvelopeProgress(env);
                 const activeSigner = getActiveSigner(env);
+                const myTurnHint = getMyTurnHint(env, currentUser, activeSigner);
                 const sla = computeSlaStatus(env);
                 const deletable = canDeleteEnvelope(env, currentUser);
 
@@ -372,6 +455,11 @@ export function DashboardView({
                           {progress.signedCount} / {progress.totalSigners}
                         </span>
                       </div>
+                      {myTurnHint && (
+                        <div className={`text-[11px] ${myTurnHint.colorClass}`}>
+                          {myTurnHint.label}
+                        </div>
+                      )}
                       <div className="h-1.5 w-full rounded-full bg-slate-200 overflow-hidden">
                         <div
                           style={{ width: `${progress.percent}%` }}
@@ -432,7 +520,7 @@ export function DashboardView({
                         <button
                           type="button"
                           onClick={() => setConfirmDeleteEnv(env)}
-                          aria-label={`حذف مسودة ${env.title}`}
+                          aria-label={`حذف معاملة ${env.title}`}
                           className="p-2 rounded-lg border border-rose-200 text-rose-600 hover:bg-rose-50 cursor-pointer"
                         >
                           <Trash2 className="h-4 w-4" />
@@ -449,12 +537,32 @@ export function DashboardView({
               <table className="w-full text-right border-collapse">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50/70 text-[11px] font-semibold text-slate-500">
-                  <th className="py-3 px-4">المستند والمرجع</th>
-                  <th className="py-3 px-3">الحالة ومهلة SLA</th>
-                  <th className="py-3 px-3">التسلسل</th>
-                  <th className="py-3 px-3">الدور الحالي</th>
-                  <th className="py-3 px-3 hidden xl:table-cell">آخر تحديث</th>
-                  <th className="py-3 px-4 text-left">إجراءات</th>
+                  {isAdmin && onBulkDeleteEnvelopes && (
+                    <th className="py-3 pr-3 pl-1 w-8">
+                      <input
+                        type="checkbox"
+                        aria-label="تحديد جميع المعاملات المعروضة"
+                        checked={
+                          filtered.length > 0 &&
+                          filtered.every((env) => selectedIds.includes(env.id))
+                        }
+                        onChange={(e) => {
+                          if (e.target.checked) {
+                            setSelectedIds(filtered.map((env) => env.id));
+                          } else {
+                            setSelectedIds([]);
+                          }
+                        }}
+                        className="h-3.5 w-3.5 accent-rose-600 cursor-pointer"
+                      />
+                    </th>
+                  )}
+                  <th className="py-3 px-3">المستند والمرجع</th>
+                  <th className="py-3 px-2.5">الحالة ومهلة SLA</th>
+                  <th className="py-3 px-2.5">التسلسل</th>
+                  <th className="py-3 px-2.5">الدور الحالي</th>
+                  <th className="py-3 px-2.5 hidden 2xl:table-cell">آخر تحديث</th>
+                  <th className="py-3 px-3 text-left">إجراءات</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 text-xs">
@@ -462,12 +570,36 @@ export function DashboardView({
                   const st = statusMeta(env.status);
                   const progress = computeEnvelopeProgress(env);
                   const activeSigner = getActiveSigner(env);
+                  const myTurnHint = getMyTurnHint(env, currentUser, activeSigner);
                   const sla = computeSlaStatus(env);
                   const deletable = canDeleteEnvelope(env, currentUser);
+                  const isSelected = selectedIds.includes(env.id);
 
                   return (
-                    <tr key={env.id} className="hover:bg-slate-50/80 transition-colors">
-                      <td className="py-3.5 px-4 max-w-[270px]">
+                    <tr
+                      key={env.id}
+                      className={`hover:bg-slate-50/80 transition-colors ${
+                        isSelected ? 'bg-rose-50/40' : ''
+                      }`}
+                    >
+                      {isAdmin && onBulkDeleteEnvelopes && (
+                        <td className="py-3.5 pr-3 pl-1 w-8">
+                          <input
+                            type="checkbox"
+                            aria-label={`تحديد معاملة ${env.title}`}
+                            checked={isSelected}
+                            onChange={(e) => {
+                              setSelectedIds((prev) =>
+                                e.target.checked
+                                  ? [...prev, env.id]
+                                  : prev.filter((id) => id !== env.id)
+                              );
+                            }}
+                            className="h-3.5 w-3.5 accent-rose-600 cursor-pointer"
+                          />
+                        </td>
+                      )}
+                      <td className="py-3.5 px-3 max-w-[240px]">
                         <button
                           type="button"
                           onClick={() =>
@@ -554,14 +686,20 @@ export function DashboardView({
                             <div className="font-medium text-slate-900">
                               #{activeSigner.order} · {activeSigner.name}
                             </div>
-                            <div className="text-[11px] text-slate-500">{activeSigner.roleTitle}</div>
+                            {myTurnHint ? (
+                              <div className={`text-[11px] mt-0.5 ${myTurnHint.colorClass}`}>
+                                {myTurnHint.label}
+                              </div>
+                            ) : (
+                              <div className="text-[11px] text-slate-500">{activeSigner.roleTitle}</div>
+                            )}
                           </div>
                         ) : (
                           <span className="text-slate-400">—</span>
                         )}
                       </td>
 
-                      <td className="py-3.5 px-3 whitespace-nowrap hidden xl:table-cell">
+                      <td className="py-3.5 px-2.5 whitespace-nowrap hidden 2xl:table-cell">
                         {(() => {
                           const [datePart, timePart] = formatArabicDateTime(env.updatedAt).split(' · ');
                           return (
@@ -573,7 +711,7 @@ export function DashboardView({
                         })()}
                       </td>
 
-                      <td className="py-3.5 px-4 text-left whitespace-nowrap">
+                      <td className="py-3.5 px-3 text-left whitespace-nowrap">
                         <div className="inline-flex items-center gap-1">
                           <button
                             type="button"
@@ -624,8 +762,8 @@ export function DashboardView({
                             <button
                               type="button"
                               onClick={() => setConfirmDeleteEnv(env)}
-                              aria-label={`حذف مسودة ${env.title}`}
-                              title="حذف المسودة"
+                              aria-label={`حذف معاملة ${env.title}`}
+                              title={env.status === 'draft' ? 'حذف المسودة' : 'حذف المعاملة نهائياً'}
                               className="p-1.5 rounded-md border border-rose-200 text-rose-600 hover:bg-rose-50 cursor-pointer"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
@@ -643,7 +781,7 @@ export function DashboardView({
         )}
       </section>
 
-      {/* Draft Deletion Confirmation Modal */}
+      {/* Envelope / Draft Deletion Confirmation Modal */}
       {confirmDeleteEnv && (
         <div
           role="dialog"
@@ -653,11 +791,13 @@ export function DashboardView({
         >
           <div className="w-full max-w-md rounded-xl bg-white border border-slate-200 p-6 space-y-4">
             <h3 id="delete-draft-title" className="text-base font-bold text-slate-900">
-              تأكيد حذف المسودة
+              {confirmDeleteEnv.status === 'draft' ? 'تأكيد حذف المسودة' : 'تأكيد حذف المعاملة نهائياً'}
             </h3>
             <p className="text-xs text-slate-600 leading-relaxed">
-              هل أنت متأكد من حذف المسودة «<strong>{confirmDeleteEnv.title}</strong>»؟ سيتم حذف
-              الملف والصفحات المرتبطة بها نهائياً.
+              هل أنت متأكد من حذف{' '}
+              {confirmDeleteEnv.status === 'draft' ? 'المسودة' : 'المعاملة'} «
+              <strong>{confirmDeleteEnv.title}</strong>»؟ سيتم حذف الملف والصفحات المرتبطة بها
+              نهائياً من المنصة.
             </p>
             <div className="flex items-center justify-end gap-2 pt-2">
               <button
@@ -671,11 +811,61 @@ export function DashboardView({
                 type="button"
                 onClick={() => {
                   onDeleteDraft(confirmDeleteEnv);
+                  setSelectedIds((prev) => prev.filter((id) => id !== confirmDeleteEnv.id));
                   setConfirmDeleteEnv(null);
                 }}
                 className="rounded-lg bg-rose-600 hover:bg-rose-700 px-4 py-2 text-xs font-semibold text-white cursor-pointer"
               >
-                حذف المسودة نهائياً
+                {confirmDeleteEnv.status === 'draft' ? 'حذف المسودة نهائياً' : 'حذف المعاملة نهائياً'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Bulk Envelopes Deletion Confirmation Modal (System Admin) */}
+      {confirmBulkDelete && onBulkDeleteEnvelopes && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="bulk-delete-envelopes-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
+        >
+          <div className="w-full max-w-md rounded-xl bg-white border border-slate-200 p-6 space-y-4">
+            <h3 id="bulk-delete-envelopes-title" className="text-base font-bold text-slate-900">
+              تأكيد حذف المعاملات المحددة ({selectedIds.length})
+            </h3>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              سيتم حذف <strong>{selectedIds.length}</strong> معاملات محددة مع جميع ملفاتها وصفحاتها
+              ورموز التحقق المرتبطة بها نهائياً من المنصة.
+            </p>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={bulkDeleting}
+                onClick={() => setConfirmBulkDelete(false)}
+                className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                إلغاء
+              </button>
+              <button
+                type="button"
+                data-testid="confirm-bulk-delete-envelopes-btn"
+                disabled={bulkDeleting}
+                onClick={async () => {
+                  setBulkDeleting(true);
+                  try {
+                    const targets = envelopes.filter((e) => selectedIds.includes(e.id));
+                    await onBulkDeleteEnvelopes(targets);
+                    setSelectedIds([]);
+                    setConfirmBulkDelete(false);
+                  } finally {
+                    setBulkDeleting(false);
+                  }
+                }}
+                className="rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-white cursor-pointer"
+              >
+                {bulkDeleting ? 'جاري الحذف...' : 'حذف المحدد نهائياً'}
               </button>
             </div>
           </div>

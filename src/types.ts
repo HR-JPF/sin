@@ -12,6 +12,8 @@ export type NoteType = 'file_note' | 'fyi_note';
 
 export type UserRole = 'admin' | 'manager' | 'supervisor' | 'employee';
 
+export type EnvelopeVisibilityScope = 'own' | 'department' | 'all';
+
 export type MemberAccountStatus = 'invited' | 'active' | 'suspended';
 
 export type InviteVerificationMode = 'random_code' | 'phone_last4';
@@ -58,6 +60,10 @@ export interface UserProfile {
   departmentId: string;
   departmentName: string;
   role: UserRole;
+  envelopeVisibility?: EnvelopeVisibilityScope;
+  canCreateEnvelopes?: boolean;
+  canManageTemplates?: boolean;
+  canManageWorkflows?: boolean;
   canManageMembers?: boolean;
   accountStatus?: MemberAccountStatus;
   mustChangePassword?: boolean;
@@ -86,6 +92,10 @@ export interface DirectoryMember {
   departmentId: string;
   departmentName: string;
   role: UserRole;
+  envelopeVisibility?: EnvelopeVisibilityScope;
+  canCreateEnvelopes?: boolean;
+  canManageTemplates?: boolean;
+  canManageWorkflows?: boolean;
   canManageMembers?: boolean;
   accountStatus?: MemberAccountStatus;
   mustChangePassword?: boolean;
@@ -346,6 +356,8 @@ export interface Envelope {
   returnReason?: string;
   createdByUid?: string;
   createdBy: string;
+  departmentIds?: string[];
+  participantUids?: string[];
   createdAt: string;
   updatedAt: string;
   signers: Signer[];

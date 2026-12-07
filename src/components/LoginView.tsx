@@ -17,7 +17,6 @@ interface LoginViewProps {
   onGoogleSignIn: () => void;
   onEmailSignIn: (email: string, password: string) => Promise<void>;
   onForgotPassword: (email: string) => Promise<void>;
-  onEnterDemoMode: (role: 'admin' | 'supervisor' | 'employee') => void;
   signingIn: boolean;
   errorMessage: string | null;
 }
@@ -26,7 +25,6 @@ export function LoginView({
   onGoogleSignIn,
   onEmailSignIn,
   onForgotPassword,
-  onEnterDemoMode,
   signingIn,
   errorMessage,
 }: LoginViewProps) {
@@ -332,39 +330,6 @@ export function LoginView({
                     <span className="font-bold text-slate-800">التسجيل الذاتي مغلق:</span> تُنشأ
                     الحسابات وتُرسل كلمات المرور المؤقتة حصرياً عبر مدير النظام أو من يمنحه الصلاحية.
                   </span>
-                </div>
-
-                {/* Local Demo Preview Options */}
-                <div className="pt-2 border-t border-slate-200 space-y-2.5">
-                  <div className="text-[11px] text-slate-400 text-center">
-                    أو معاينة المنصة محلياً حسب الصلاحية
-                  </div>
-                  <div className="grid grid-cols-3 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => onEnterDemoMode('admin')}
-                      className="flex items-center justify-center gap-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 px-2 py-2 text-[11px] font-semibold text-slate-800 transition-colors cursor-pointer"
-                    >
-                      <Eye className="h-3 w-3 text-[#0F766E] shrink-0" />
-                      <span>مدير نظام</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onEnterDemoMode('supervisor')}
-                      className="flex items-center justify-center gap-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 px-2 py-2 text-[11px] font-semibold text-slate-800 transition-colors cursor-pointer"
-                    >
-                      <Eye className="h-3 w-3 text-amber-600 shrink-0" />
-                      <span>مشرف</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onEnterDemoMode('employee')}
-                      className="flex items-center justify-center gap-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 px-2 py-2 text-[11px] font-semibold text-slate-800 transition-colors cursor-pointer"
-                    >
-                      <Eye className="h-3 w-3 text-slate-600 shrink-0" />
-                      <span>موظف</span>
-                    </button>
-                  </div>
                 </div>
               </>
             )}

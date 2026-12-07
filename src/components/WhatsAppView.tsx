@@ -1,4 +1,4 @@
-import { ExternalLink, MessageSquare, Send, Server } from 'lucide-react';
+import { ExternalLink, MessageSquare, Send, Server, Trash2 } from 'lucide-react';
 import type { Envelope, WhatsAppLog, WhatsAppServerStatus } from '../types';
 import { formatArabicDateTime, getActiveSigner } from '../utils/workflow';
 
@@ -6,7 +6,10 @@ interface WhatsAppViewProps {
   envelopes: Envelope[];
   logs: WhatsAppLog[];
   serverStatus: WhatsAppServerStatus;
+  isFullAdmin?: boolean;
   onOpenDispatch: (envelope: Envelope, signerId?: string) => void;
+  onDeleteLog?: (logId: string) => void;
+  onClearLogs?: () => void;
 }
 
 function logStatusLabel(status: WhatsAppLog['status']): { text: string; className: string } {
@@ -27,7 +30,10 @@ export function WhatsAppView({
   envelopes,
   logs,
   serverStatus,
+  isFullAdmin = false,
   onOpenDispatch,
+  onDeleteLog,
+  onClearLogs,
 }: WhatsAppViewProps) {
   const pendingEnvelopes = envelopes.filter((e) => e.status === 'in_progress');
 
@@ -143,9 +149,21 @@ export function WhatsAppView({
 
       {/* Complete Notification History Table */}
       <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+        <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-sm font-bold text-slate-900">سجل إشعارات الواتساب المرسلة</h2>
-          <span className="text-xs text-slate-500 font-mono tabular-nums">{logs.length} سجل</span>
+          <div className="flex items-center gap-3">
+            <span className="text-xs text-slate-500 font-mono tabular-nums">{logs.length} سجل</span>
+            {isFullAdmin && logs.length > 0 && onClearLogs && (
+              <button
+                type="button"
+                onClick={onClearLogs}
+                className="inline-flex items-center gap-1 rounded-md border border-rose-200 bg-rose-50 hover:bg-rose-100 px-2.5 py-1 text-[11px] font-semibold text-rose-700 cursor-pointer"
+              >
+                <Trash2 className="h-3 w-3" />
+                <span>مسح السجل</span>
+              </button>
+            )}
+          </div>
         </div>
 
         {logs.length === 0 ? (
@@ -194,15 +212,28 @@ export function WhatsAppView({
                         {formatArabicDateTime(log.timestamp)}
                       </td>
                       <td className="py-3 px-5 text-left whitespace-nowrap">
-                        <a
-                          href={log.waWebUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 text-xs font-semibold text-[#0F766E] hover:underline"
-                        >
-                          <span>فتح المحادثة</span>
-                          <ExternalLink className="h-3 w-3" />
-                        </a>
+                        <div className="inline-flex items-center gap-2">
+                          <a
+                            href={log.waWebUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-xs font-semibold text-[#0F766E] hover:underline"
+                          >
+                            <span>فتح المحادثة</span>
+                            <ExternalLink className="h-3 w-3" />
+                          </a>
+                          {isFullAdmin && onDeleteLog && (
+                            <button
+                              type="button"
+                              onClick={() => onDeleteLog(log.id)}
+                              title="حذف السجل"
+                              aria-label={`حذف سجل واتساب ${log.recipientName}`}
+                              className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   );

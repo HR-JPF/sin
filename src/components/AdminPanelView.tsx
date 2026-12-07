@@ -10,7 +10,9 @@ import {
   Lock,
   MessageSquare,
   Plus,
+  RotateCcw,
   Shield,
+  SlidersHorizontal,
   Stamp,
   Trash2,
   Upload,
@@ -22,24 +24,40 @@ import {
 import type {
   Department,
   DirectoryMember,
+  EnvelopeVisibilityScope,
   MemberAdminInviteMeta,
   OfficialStamp,
   SignatureChangeRequest,
   UserRole,
 } from '../types';
 import { makeOfficialStampSvgDataUrl, ORG_ID } from '../data/seedData';
-import { formatArabicDateTime, getRoleLabel } from '../utils/workflow';
+import {
+  formatArabicDateTime,
+  getDefaultEnvelopeVisibility,
+  getEffectiveUserPermissions,
+  getEnvelopeVisibilityLabel,
+  getRoleLabel,
+} from '../utils/workflow';
 
 interface AdminPanelViewProps {
   adminUid: string;
   adminName: string;
   isFullAdmin: boolean;
-  initialTab?: 'requests' | 'members' | 'departments' | 'stamps';
+  initialTab?: 'requests' | 'members' | 'permissions' | 'departments' | 'stamps';
   departments: Department[];
   directory: DirectoryMember[];
   adminInviteMeta: MemberAdminInviteMeta[];
   stamps: OfficialStamp[];
   signatureRequests: SignatureChangeRequest[];
+  demoEnvelopesCount?: number;
+  totalEnvelopesCount?: number;
+  demoMembersCount?: number;
+  whatsappLogsCount?: number;
+  onPurgeDemoTransactions?: () => Promise<void> | void;
+  onPurgeAllEnvelopes?: () => Promise<void> | void;
+  onPurgeDemoMembers?: () => Promise<void> | void;
+  onClearWhatsAppLogs?: () => Promise<void> | void;
+  onDeleteMember?: (member: DirectoryMember) => Promise<void> | void;
   onReviewSignatureRequest: (
     req: SignatureChangeRequest,
     decision: 'approved' | 'rejected',
@@ -55,6 +73,7 @@ interface AdminPanelViewProps {
     departmentId: string;
     departmentName: string;
     role: UserRole;
+    envelopeVisibility?: EnvelopeVisibilityScope;
     canManageMembers?: boolean;
     phone: string;
     email: string;
@@ -65,7 +84,13 @@ interface AdminPanelViewProps {
   onDeleteStamp: (stampId: string) => Promise<void> | void;
 }
 
-type AdminTab = 'requests' | 'members' | 'departments' | 'stamps';
+type AdminTab = 'requests' | 'members' | 'permissions' | 'departments' | 'stamps';
+
+type ConfirmCleanupAction =
+  | { type: 'delete_member'; member: DirectoryMember }
+  | { type: 'purge_demo_members' }
+  | { type: 'purge_all_envelopes' }
+  | { type: 'clear_whatsapp_logs' };
 
 export function AdminPanelView({
   adminUid,
@@ -77,6 +102,15 @@ export function AdminPanelView({
   adminInviteMeta,
   stamps,
   signatureRequests,
+  demoEnvelopesCount = 0,
+  totalEnvelopesCount = 0,
+  demoMembersCount = 0,
+  whatsappLogsCount = 0,
+  onPurgeDemoTransactions,
+  onPurgeAllEnvelopes,
+  onPurgeDemoMembers,
+  onClearWhatsAppLogs,
+  onDeleteMember,
   onReviewSignatureRequest,
   onSaveDepartment,
   onDeleteDepartment,
@@ -88,6 +122,9 @@ export function AdminPanelView({
   onDeleteStamp,
 }: AdminPanelViewProps) {
   const [tab, setTab] = useState<AdminTab>(isFullAdmin ? initialTab || 'members' : 'members');
+  const [purgingDemo, setPurgingDemo] = useState(false);
+  const [confirmAction, setConfirmAction] = useState<ConfirmCleanupAction | null>(null);
+  const [executingConfirm, setExecutingConfirm] = useState(false);
 
   useEffect(() => {
     if (!isFullAdmin) {
@@ -105,6 +142,7 @@ export function AdminPanelView({
   const [memberEmployeeNo, setMemberEmployeeNo] = useState('');
   const [memberDeptId, setMemberDeptId] = useState(departments[0]?.id || 'dept-ops');
   const [memberRole, setMemberRole] = useState<UserRole>('employee');
+  const [memberVisibility, setMemberVisibility] = useState<EnvelopeVisibilityScope>('own');
   const [memberCanManage, setMemberCanManage] = useState(false);
   const [memberPhone, setMemberPhone] = useState('+9665');
   const [memberEmail, setMemberEmail] = useState('');
@@ -166,6 +204,11 @@ export function AdminPanelView({
         departmentId: dept?.id || 'dept-ops',
         departmentName: dept?.name || 'العمليات وتقنية المعلومات',
         role: isFullAdmin ? memberRole : memberRole === 'admin' ? 'manager' : memberRole,
+        envelopeVisibility: isFullAdmin
+          ? memberVisibility
+          : memberVisibility === 'all'
+          ? 'department'
+          : memberVisibility,
         canManageMembers: isFullAdmin ? memberCanManage : false,
         phone: memberPhone.trim(),
         email: cleanEmail,
@@ -176,6 +219,7 @@ export function AdminPanelView({
       setMemberPhone('+9665');
       setMemberEmail('');
       setMemberRole('employee');
+      setMemberVisibility('own');
       setMemberCanManage(false);
     } catch (err) {
       setMemberFormError(
@@ -308,6 +352,12 @@ export function AdminPanelView({
             [
               { id: 'members', label: 'الأعضاء والحسابات', icon: Users, count: directory.length },
               {
+                id: 'permissions',
+                label: 'التحكم بالصلاحيات',
+                icon: SlidersHorizontal,
+                count: directory.length,
+              },
+              {
                 id: 'requests',
                 label: 'طلبات اعتماد التوقيع',
                 icon: Lock,
@@ -323,6 +373,7 @@ export function AdminPanelView({
               <button
                 key={t.id}
                 type="button"
+                data-testid={`admin-tab-${t.id}`}
                 onClick={() => setTab(t.id)}
                 className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
                   tab === t.id
@@ -551,7 +602,11 @@ export function AdminPanelView({
                 <select
                   id="new-member-role"
                   value={memberRole}
-                  onChange={(e) => setMemberRole(e.target.value as UserRole)}
+                  onChange={(e) => {
+                    const nextRole = e.target.value as UserRole;
+                    setMemberRole(nextRole);
+                    setMemberVisibility(getDefaultEnvelopeVisibility(nextRole));
+                  }}
                   className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs focus:border-[#0F766E] focus:outline-none"
                 >
                   <option value="employee">موظف</option>
@@ -619,18 +674,55 @@ export function AdminPanelView({
               </div>
             </div>
 
-            {isFullAdmin && (
-              <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer pt-1">
-                <input
-                  type="checkbox"
-                  checked={memberCanManage}
-                  onChange={(e) => setMemberCanManage(e.target.checked)}
-                  className="h-3.5 w-3.5 accent-[#0F766E]"
-                />
-                <span>منح هذا العضو صلاحية إضافة أعضاء جدد وإرسال بيانات الدخول</span>
-              </label>
-            )}
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-1 border-t border-slate-100">
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="inline-flex items-center gap-2 text-xs text-slate-700">
+                  <span className="font-semibold text-slate-600">نطاق رؤية المعاملات:</span>
+                  <select
+                    aria-label="نطاق رؤية المعاملات للعضو الجديد"
+                    value={memberVisibility}
+                    onChange={(e) => setMemberVisibility(e.target.value as EnvelopeVisibilityScope)}
+                    className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs focus:border-[#0F766E] focus:outline-none"
+                  >
+                    <option value="own">معاملاته فقط (الافتراضي للموظف)</option>
+                    <option value="department">معاملات إدارته فقط</option>
+                    {isFullAdmin && <option value="all">جميع معاملات المنشأة</option>}
+                  </select>
+                </label>
+
+                {isFullAdmin && (
+                  <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={memberCanManage}
+                      onChange={(e) => setMemberCanManage(e.target.checked)}
+                      className="h-3.5 w-3.5 accent-[#0F766E]"
+                    />
+                    <span>منح صلاحية إضافة أعضاء جدد</span>
+                  </label>
+                )}
+              </div>
+            </div>
           </form>
+
+          {/* Optional 1-click Demo Members Cleanup Strip (Full Admin Only) */}
+          {isFullAdmin && demoMembersCount > 0 && onPurgeDemoMembers && (
+            <div className="rounded-xl border border-rose-200 bg-rose-50/70 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+              <div className="text-xs text-rose-900">
+                يوجد <strong className="font-mono tabular-nums">{demoMembersCount}</strong> أعضاء
+                تجريبيين افتراضيين في الدليل. يمكنك حذفهم جميعاً دفعة واحدة أو حذف كل عضو بشكل فردي.
+              </div>
+              <button
+                type="button"
+                data-testid="purge-demo-members-btn"
+                onClick={() => setConfirmAction({ type: 'purge_demo_members' })}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 px-3.5 py-1.5 text-xs font-semibold text-white cursor-pointer whitespace-nowrap"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>حذف الأعضاء التجريبيين ({demoMembersCount})</span>
+              </button>
+            </div>
+          )}
 
           {/* Full-width Members Directory Table */}
           <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
@@ -803,27 +895,41 @@ export function AdminPanelView({
                               <span>إرسال واتساب</span>
                             </button>
                             {isFullAdmin && !isSelf && (
-                              <button
-                                type="button"
-                                onClick={() => onToggleMemberSuspended(m)}
-                                title={acctStatus === 'suspended' ? 'إعادة تفعيل الحساب' : 'إيقاف الحساب مؤقتاً'}
-                                aria-label={
-                                  acctStatus === 'suspended'
-                                    ? `إعادة تفعيل حساب ${m.name}`
-                                    : `إيقاف حساب ${m.name}`
-                                }
-                                className={`p-1.5 rounded-md border cursor-pointer ${
-                                  acctStatus === 'suspended'
-                                    ? 'border-emerald-200 text-emerald-700 hover:bg-emerald-50'
-                                    : 'border-slate-200 text-slate-500 hover:text-rose-600 hover:border-rose-200 hover:bg-rose-50'
-                                }`}
-                              >
-                                {acctStatus === 'suspended' ? (
-                                  <UserCheck className="h-3.5 w-3.5" />
-                                ) : (
-                                  <Ban className="h-3.5 w-3.5" />
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => onToggleMemberSuspended(m)}
+                                  title={acctStatus === 'suspended' ? 'إعادة تفعيل الحساب' : 'إيقاف الحساب مؤقتاً'}
+                                  aria-label={
+                                    acctStatus === 'suspended'
+                                      ? `إعادة تفعيل حساب ${m.name}`
+                                      : `إيقاف حساب ${m.name}`
+                                  }
+                                  className={`p-1.5 rounded-md border cursor-pointer ${
+                                    acctStatus === 'suspended'
+                                      ? 'border-emerald-200 text-emerald-700 hover:bg-emerald-50'
+                                      : 'border-slate-200 text-slate-500 hover:text-amber-700 hover:border-amber-200 hover:bg-amber-50'
+                                  }`}
+                                >
+                                  {acctStatus === 'suspended' ? (
+                                    <UserCheck className="h-3.5 w-3.5" />
+                                  ) : (
+                                    <Ban className="h-3.5 w-3.5" />
+                                  )}
+                                </button>
+                                {onDeleteMember && (
+                                  <button
+                                    type="button"
+                                    data-testid={`delete-member-${m.memberId}`}
+                                    onClick={() => setConfirmAction({ type: 'delete_member', member: m })}
+                                    title="حذف العضو نهائياً"
+                                    aria-label={`حذف العضو ${m.name}`}
+                                    className="p-1.5 rounded-md border border-rose-200 text-rose-600 hover:bg-rose-50 cursor-pointer"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  </button>
                                 )}
-                              </button>
+                              </>
                             )}
                           </div>
                         </td>
@@ -834,6 +940,315 @@ export function AdminPanelView({
               </table>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* TAB: Full Permissions Control Matrix (Full Admin Only) */}
+      {isFullAdmin && tab === 'permissions' && (
+        <div className="space-y-6">
+          {/* Role Visibility Summary Strip */}
+          <section className="grid grid-cols-1 md:grid-cols-3 gap-px bg-slate-200 border border-slate-200 rounded-xl overflow-hidden">
+            <div className="p-4 bg-white">
+              <div className="text-xs font-bold text-slate-900">موظف (الافتراضي)</div>
+              <div className="text-[11px] text-slate-500 mt-1 leading-relaxed">
+                يرى <strong>معاملاته فقط</strong> (التي أنشأها أو التي يكون فيها موقّعاً أو نسخة اطلاع
+                أو مفوّضاً عنها).
+              </div>
+            </div>
+            <div className="p-4 bg-white">
+              <div className="text-xs font-bold text-slate-900">مشرف / مدير إدارة</div>
+              <div className="text-[11px] text-slate-500 mt-1 leading-relaxed">
+                يرى <strong>معاملات إدارته فقط</strong> مع إمكانية إدارة القوالب ومسارات الاعتماد.
+              </div>
+            </div>
+            <div className="p-4 bg-white">
+              <div className="text-xs font-bold text-[#0F766E]">مدير النظام</div>
+              <div className="text-[11px] text-slate-500 mt-1 leading-relaxed">
+                يرى <strong>جميع معاملات المنشأة</strong> ويملك تحكماً كاملاً بالصلاحيات وتخصيص
+                نطاق الرؤية وحذف المعاملات التجريبية.
+              </div>
+            </div>
+          </section>
+
+          {/* Per-Member Permissions Matrix */}
+          <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                  <SlidersHorizontal className="h-4 w-4 text-[#0F766E]" />
+                  <span>مصفوفة التحكم بصلاحيات الأعضاء ونطاق رؤية المعاملات</span>
+                </h2>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  تُطبَّق جميع التعديلات فوراً على مستوى قاعدة البيانات والواجهة لكل عضو.
+                </p>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table
+                data-testid="admin-permissions-table"
+                className="w-full text-right border-collapse text-xs"
+              >
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold text-slate-500">
+                    <th className="py-3 px-4">العضو والإدارة</th>
+                    <th className="py-3 px-3">الدور الوظيفي</th>
+                    <th className="py-3 px-3">نطاق رؤية المعاملات</th>
+                    <th className="py-3 px-2 text-center">إنشاء معاملات</th>
+                    <th className="py-3 px-2 text-center">إدارة القوالب</th>
+                    <th className="py-3 px-2 text-center">مسارات الاعتماد</th>
+                    <th className="py-3 px-2 text-center">إضافة أعضاء</th>
+                    <th className="py-3 px-4 text-left">الأمان وكلمة المرور</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200">
+                  {directory.map((m) => {
+                    const perms = getEffectiveUserPermissions(m);
+                    const isSelf = m.uid === adminUid || m.memberId === adminUid;
+                    const isMemberAdmin = m.role === 'admin';
+                    return (
+                      <tr
+                        key={m.memberId}
+                        data-testid={`perm-row-${m.name}`}
+                        className="hover:bg-slate-50/70"
+                      >
+                        <td className="py-3 px-4">
+                          <div className="font-bold text-slate-900">{m.name}</div>
+                          <div className="text-[11px] text-slate-500">{m.departmentName}</div>
+                        </td>
+                        <td className="py-3 px-3">
+                          <select
+                            aria-label={`دور ${m.name}`}
+                            disabled={isSelf}
+                            value={m.role}
+                            onChange={(e) => {
+                              const nextRole = e.target.value as UserRole;
+                              const nextLeader =
+                                nextRole === 'admin' ||
+                                nextRole === 'manager' ||
+                                nextRole === 'supervisor';
+                              onSaveMember(
+                                {
+                                  ...m,
+                                  role: nextRole,
+                                  envelopeVisibility: getDefaultEnvelopeVisibility(nextRole),
+                                  canManageTemplates: nextLeader,
+                                  canManageWorkflows: nextLeader,
+                                  canManageMembers: nextRole === 'admin' ? true : m.canManageMembers,
+                                },
+                                false
+                              );
+                            }}
+                            className="rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold disabled:opacity-60"
+                          >
+                            <option value="employee">{getRoleLabel('employee')}</option>
+                            <option value="supervisor">{getRoleLabel('supervisor')}</option>
+                            <option value="manager">{getRoleLabel('manager')}</option>
+                            <option value="admin">{getRoleLabel('admin')}</option>
+                          </select>
+                        </td>
+                        <td className="py-3 px-3">
+                          <select
+                            aria-label={`نطاق رؤية معاملات ${m.name}`}
+                            disabled={isMemberAdmin}
+                            value={perms.envelopeVisibility}
+                            onChange={(e) =>
+                              onSaveMember(
+                                {
+                                  ...m,
+                                  envelopeVisibility: e.target.value as EnvelopeVisibilityScope,
+                                },
+                                false
+                              )
+                            }
+                            className="rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium disabled:bg-slate-50 disabled:text-slate-500"
+                          >
+                            <option value="own">{getEnvelopeVisibilityLabel('own')}</option>
+                            <option value="department">
+                              {getEnvelopeVisibilityLabel('department')}
+                            </option>
+                            <option value="all">{getEnvelopeVisibilityLabel('all')}</option>
+                          </select>
+                        </td>
+                        <td className="py-3 px-2 text-center">
+                          <input
+                            type="checkbox"
+                            aria-label={`سماح ${m.name} بإنشاء المعاملات`}
+                            disabled={isMemberAdmin}
+                            checked={perms.canCreateEnvelopes}
+                            onChange={(e) =>
+                              onSaveMember({ ...m, canCreateEnvelopes: e.target.checked }, false)
+                            }
+                            className="h-4 w-4 accent-[#0F766E] cursor-pointer disabled:opacity-60"
+                          />
+                        </td>
+                        <td className="py-3 px-2 text-center">
+                          <input
+                            type="checkbox"
+                            aria-label={`سماح ${m.name} بإدارة القوالب`}
+                            disabled={isMemberAdmin}
+                            checked={perms.canManageTemplates}
+                            onChange={(e) =>
+                              onSaveMember({ ...m, canManageTemplates: e.target.checked }, false)
+                            }
+                            className="h-4 w-4 accent-[#0F766E] cursor-pointer disabled:opacity-60"
+                          />
+                        </td>
+                        <td className="py-3 px-2 text-center">
+                          <input
+                            type="checkbox"
+                            aria-label={`سماح ${m.name} بإدارة مسارات الاعتماد`}
+                            disabled={isMemberAdmin}
+                            checked={perms.canManageWorkflows}
+                            onChange={(e) =>
+                              onSaveMember({ ...m, canManageWorkflows: e.target.checked }, false)
+                            }
+                            className="h-4 w-4 accent-[#0F766E] cursor-pointer disabled:opacity-60"
+                          />
+                        </td>
+                        <td className="py-3 px-2 text-center">
+                          <input
+                            type="checkbox"
+                            aria-label={`سماح ${m.name} بإضافة الأعضاء`}
+                            disabled={isMemberAdmin}
+                            checked={perms.canManageMembers}
+                            onChange={(e) =>
+                              onSaveMember({ ...m, canManageMembers: e.target.checked }, false)
+                            }
+                            className="h-4 w-4 accent-[#0F766E] cursor-pointer disabled:opacity-60"
+                          />
+                        </td>
+                        <td className="py-3 px-4 text-left whitespace-nowrap">
+                          {isSelf ? (
+                            <span className="text-[11px] text-slate-400">حسابك الحالي</span>
+                          ) : m.mustChangePassword ? (
+                            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-700">
+                              <KeyRound className="h-3.5 w-3.5" />
+                              مُلزم بالتغيير عند الدخول
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onSaveMember({ ...m, mustChangePassword: true }, false)
+                              }
+                              className="inline-flex items-center gap-1 rounded-md border border-amber-200 bg-amber-50 hover:bg-amber-100 px-2.5 py-1 text-[11px] font-semibold text-amber-800 cursor-pointer"
+                            >
+                              <RotateCcw className="h-3 w-3" />
+                              <span>إلزام بتغيير كلمة المرور</span>
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          {/* Production Readiness: Admin Data Cleanup & Reset Tools */}
+          {(onPurgeDemoTransactions || onPurgeAllEnvelopes || onPurgeDemoMembers || onClearWhatsAppLogs) && (
+            <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  تنظيف وإدارة بيانات المنصة قبل التشغيل الفعلي
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  احذف البيانات التجريبية أو نظّف المعاملات والأعضاء التجريبيين وسجل الواتساب بضغطة زر.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                {/* Transactions Cleanup */}
+                <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4 flex flex-col justify-between gap-3">
+                  <div>
+                    <div className="text-xs font-bold text-slate-900">المعاملات والملفات</div>
+                    <div className="text-[11px] text-slate-500 mt-1">
+                      الإجمالي الحالي: <strong className="font-mono text-slate-800">{totalEnvelopesCount}</strong>
+                      {demoEnvelopesCount > 0 ? ` (منها ${demoEnvelopesCount} تجريبية)` : ' · لا توجد معاملات تجريبية'}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {demoEnvelopesCount > 0 && onPurgeDemoTransactions && (
+                      <button
+                        type="button"
+                        disabled={purgingDemo}
+                        onClick={async () => {
+                          setPurgingDemo(true);
+                          try {
+                            await onPurgeDemoTransactions();
+                          } finally {
+                            setPurgingDemo(false);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-50 px-3 py-1.5 text-[11px] font-semibold text-white cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        <span>
+                          {purgingDemo
+                            ? 'جاري الحذف...'
+                            : `حذف المعاملات التجريبية (${demoEnvelopesCount})`}
+                        </span>
+                      </button>
+                    )}
+                    {totalEnvelopesCount > 0 && onPurgeAllEnvelopes && (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmAction({ type: 'purge_all_envelopes' })}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-white hover:bg-rose-50 px-3 py-1.5 text-[11px] font-semibold text-rose-700 cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        <span>حذف جميع المعاملات ({totalEnvelopesCount})</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Demo Members Cleanup */}
+                <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4 flex flex-col justify-between gap-3">
+                  <div>
+                    <div className="text-xs font-bold text-slate-900">الأعضاء التجريبيون</div>
+                    <div className="text-[11px] text-slate-500 mt-1">
+                      {demoMembersCount > 0
+                        ? `يوجد ${demoMembersCount} أعضاء تجريبيين في الدليل.`
+                        : 'لا يوجد أعضاء تجريبيون افتراضيون حالياً.'}
+                    </div>
+                  </div>
+                  {demoMembersCount > 0 && onPurgeDemoMembers && (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmAction({ type: 'purge_demo_members' })}
+                      className="w-fit inline-flex items-center gap-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 px-3 py-1.5 text-[11px] font-semibold text-white cursor-pointer"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      <span>حذف الأعضاء التجريبيين ({demoMembersCount})</span>
+                    </button>
+                  )}
+                </div>
+
+                {/* WhatsApp Logs Cleanup */}
+                <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4 flex flex-col justify-between gap-3">
+                  <div>
+                    <div className="text-xs font-bold text-slate-900">سجل إشعارات الواتساب</div>
+                    <div className="text-[11px] text-slate-500 mt-1">
+                      عدد السجلات الحالية: <strong className="font-mono text-slate-800">{whatsappLogsCount}</strong>
+                    </div>
+                  </div>
+                  {whatsappLogsCount > 0 && onClearWhatsAppLogs && (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmAction({ type: 'clear_whatsapp_logs' })}
+                      className="w-fit inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-white hover:bg-rose-50 px-3 py-1.5 text-[11px] font-semibold text-rose-700 cursor-pointer"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      <span>مسح سجل الواتساب ({whatsappLogsCount})</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            </section>
+          )}
         </div>
       )}
 
@@ -1042,6 +1457,88 @@ export function AdminPanelView({
                 </div>
               </div>
             ))}
+          </div>
+        </div>
+      )}
+
+      {/* Admin Deletion Confirmation Modal */}
+      {confirmAction && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="admin-confirm-delete-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
+        >
+          <div className="w-full max-w-md rounded-xl bg-white border border-slate-200 p-6 space-y-4">
+            <h3 id="admin-confirm-delete-title" className="text-base font-bold text-slate-900">
+              {confirmAction.type === 'delete_member'
+                ? 'تأكيد حذف العضو نهائياً'
+                : confirmAction.type === 'purge_demo_members'
+                ? 'تأكيد حذف الأعضاء التجريبيين'
+                : confirmAction.type === 'purge_all_envelopes'
+                ? 'تأكيد حذف جميع المعاملات'
+                : 'تأكيد مسح سجل إشعارات الواتساب'}
+            </h3>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              {confirmAction.type === 'delete_member' ? (
+                <>
+                  هل أنت متأكد من حذف العضو «<strong>{confirmAction.member.name}</strong>» من دليل
+                  المنشأة؟ سيتم إزالة بياناته وحظر دخوله للمنصة فوراً. إذا كنت ترغب في إيقافه
+                  مؤقتاً فقط وإعادة تفعيله لاحقاً بنفس البريد، استخدم زر الإيقاف المؤقت بدلاً من
+                  الحذف.
+                </>
+              ) : confirmAction.type === 'purge_demo_members' ? (
+                <>
+                  سيتم حذف جميع الأعضاء التجريبيين الافتراضيين ({demoMembersCount}) من دليل المنشأة
+                  مع الإبقاء على حسابك وجميع الموظفين الحقيقيين الذين أضفتهم.
+                </>
+              ) : confirmAction.type === 'purge_all_envelopes' ? (
+                <>
+                  سيتم حذف جميع المعاملات الحالية ({totalEnvelopesCount}) مع صفحاتها وروابط التحقق
+                  الخاصة بها نهائياً ولا يمكن التراجع عن هذا الإجراء.
+                </>
+              ) : (
+                <>
+                  سيتم مسح جميع سجلات إشعارات الواتساب ({whatsappLogsCount}) نهائياً من قاعدة
+                  البيانات.
+                </>
+              )}
+            </p>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={executingConfirm}
+                onClick={() => setConfirmAction(null)}
+                className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                إلغاء
+              </button>
+              <button
+                type="button"
+                data-testid="admin-confirm-delete-submit"
+                disabled={executingConfirm}
+                onClick={async () => {
+                  setExecutingConfirm(true);
+                  try {
+                    if (confirmAction.type === 'delete_member' && onDeleteMember) {
+                      await onDeleteMember(confirmAction.member);
+                    } else if (confirmAction.type === 'purge_demo_members' && onPurgeDemoMembers) {
+                      await onPurgeDemoMembers();
+                    } else if (confirmAction.type === 'purge_all_envelopes' && onPurgeAllEnvelopes) {
+                      await onPurgeAllEnvelopes();
+                    } else if (confirmAction.type === 'clear_whatsapp_logs' && onClearWhatsAppLogs) {
+                      await onClearWhatsAppLogs();
+                    }
+                    setConfirmAction(null);
+                  } finally {
+                    setExecutingConfirm(false);
+                  }
+                }}
+                className="rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-white cursor-pointer"
+              >
+                {executingConfirm ? 'جاري التنفيذ...' : 'تأكيد الحذف النهائي'}
+              </button>
+            </div>
           </div>
         </div>
       )}

@@ -9,12 +9,16 @@ import {
   buildVerificationRecord,
   buildWhatsAppNotification,
   canDeleteEnvelope,
+  canDeleteMember,
   canSignerSignNow,
   canUserManageMembers,
   canUserSignWithFixedSignature,
   canUserUseStamp,
+  canUserViewEnvelope,
   clampFieldGeometry,
+  computeEnvelopeAccessIndex,
   computeEnvelopeProgress,
+  computeMissingEnvelopeAccessIndex,
   computeSlaStatus,
   extractPhoneLast4,
   extractTemplateVariables,
@@ -22,6 +26,8 @@ import {
   generateInviteToken,
   generateTemporaryPassword,
   getActiveSigner,
+  getDefaultEnvelopeVisibility,
+  getEffectiveUserPermissions,
   getRoleCapabilities,
   getRoleLabel,
   getSignerFieldCompletion,
@@ -33,6 +39,7 @@ import {
   isInviteValid,
   moveSignerInSequence,
   normalizeChallengeInput,
+  normalizePersonName,
   normalizePublicBaseUrl,
   normalizeWhatsAppPhone,
   reorderSignersById,
@@ -287,7 +294,7 @@ test('official stamp RBAC allows authorized department/role/admin and blocks una
   );
 });
 
-test('draft-only deletion guard permits creator/admin on drafts and blocks non-drafts', () => {
+test('envelope deletion guard lets System Admin delete any status while non-admins can only delete their own drafts', () => {
   assert.equal(
     canDeleteEnvelope({ status: 'draft', createdByUid: 'u1' }, { uid: 'u1', role: 'employee' }),
     true
@@ -297,12 +304,24 @@ test('draft-only deletion guard permits creator/admin on drafts and blocks non-d
     false
   );
   assert.equal(
+    canDeleteEnvelope({ status: 'in_progress', createdByUid: 'u1' }, { uid: 'u1', role: 'employee' }),
+    false
+  );
+  assert.equal(
+    canDeleteEnvelope({ status: 'completed', createdByUid: 'u1' }, { uid: 'u1', role: 'manager' }),
+    false
+  );
+  assert.equal(
     canDeleteEnvelope({ status: 'draft', createdByUid: 'u1' }, { uid: 'adm', role: 'admin' }),
     true
   );
   assert.equal(
     canDeleteEnvelope({ status: 'in_progress', createdByUid: 'u1' }, { uid: 'adm', role: 'admin' }),
-    false
+    true
+  );
+  assert.equal(
+    canDeleteEnvelope({ status: 'completed', createdByUid: 'u1' }, { uid: 'adm', role: 'admin' }),
+    true
   );
 });
 
@@ -713,5 +732,307 @@ test('direct account provisioning: temporary password generator, password policy
   assert.ok(credWa.message.includes('https://sign.afaq-corp.sa'));
   assert.ok(credWa.message.includes('تغيير كلمة المرور'));
 });
+
+test('RBAC permissions defaults, envelope access index, and strict visibility scoping (own / department / all)', () => {
+  // 1. Default visibility by role
+  assert.equal(getDefaultEnvelopeVisibility('employee'), 'own');
+  assert.equal(getDefaultEnvelopeVisibility('supervisor'), 'department');
+  assert.equal(getDefaultEnvelopeVisibility('manager'), 'department');
+  assert.equal(getDefaultEnvelopeVisibility('admin'), 'all');
+
+  // 2. Effective permissions resolution with explicit overrides & suspended lock
+  const empPerms = getEffectiveUserPermissions({ role: 'employee', accountStatus: 'active' });
+  assert.equal(empPerms.envelopeVisibility, 'own');
+  assert.equal(empPerms.canCreateEnvelopes, true);
+  assert.equal(empPerms.canManageTemplates, false);
+  assert.equal(empPerms.canManageWorkflows, false);
+  assert.equal(empPerms.canManagePermissions, false);
+
+  const customEmpPerms = getEffectiveUserPermissions({
+    role: 'employee',
+    accountStatus: 'active',
+    envelopeVisibility: 'department',
+    canCreateEnvelopes: false,
+    canManageTemplates: true,
+  });
+  assert.equal(customEmpPerms.envelopeVisibility, 'department');
+  assert.equal(customEmpPerms.canCreateEnvelopes, false);
+  assert.equal(customEmpPerms.canManageTemplates, true);
+
+  const suspendedPerms = getEffectiveUserPermissions({ role: 'admin', accountStatus: 'suspended' });
+  assert.equal(suspendedPerms.canCreateEnvelopes, false);
+  assert.equal(suspendedPerms.canManagePermissions, false);
+
+  // 3. Access index computation includes creator, signers, active delegate, and involved departments
+  const mockDirectory: DirectoryMember[] = [
+    {
+      memberId: 'mem-fin',
+      uid: 'uid-fin',
+      orgId: 'afaq-corp',
+      name: 'المدير المالي',
+      roleTitle: 'المدير المالي',
+      departmentId: 'dept-fin',
+      departmentName: 'الإدارة المالية',
+      role: 'manager',
+      signatureStatus: 'approved',
+      delegationActive: true,
+      delegateMemberId: 'mem-del',
+      delegateName: 'نائب المدير المالي',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    },
+    {
+      memberId: 'mem-del',
+      uid: 'uid-del',
+      orgId: 'afaq-corp',
+      name: 'نائب المدير المالي',
+      roleTitle: 'مشرف مالي',
+      departmentId: 'dept-fin',
+      departmentName: 'الإدارة المالية',
+      role: 'supervisor',
+      signatureStatus: 'approved',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    },
+    {
+      memberId: 'mem-hr-emp',
+      uid: 'uid-hr-emp',
+      orgId: 'afaq-corp',
+      name: 'موظف موارد',
+      roleTitle: 'أخصائي',
+      departmentId: 'dept-hr',
+      departmentName: 'الموارد البشرية',
+      role: 'employee',
+      signatureStatus: 'approved',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    },
+  ];
+
+  const finEnvelope = {
+    createdByUid: 'uid-creator',
+    signers: [
+      makeSigner({
+        id: 's1',
+        memberId: 'mem-fin',
+        name: 'المدير المالي',
+        department: 'الإدارة المالية',
+      }),
+    ],
+  };
+
+  const accessIdx = computeEnvelopeAccessIndex(finEnvelope, mockDirectory, 'dept-proc');
+  assert.ok(accessIdx.participantUids.includes('uid-creator'));
+  assert.ok(accessIdx.participantUids.includes('uid-fin'));
+  assert.ok(accessIdx.participantUids.includes('uid-del'));
+  assert.ok(accessIdx.departmentIds.includes('dept-proc'));
+  assert.ok(accessIdx.departmentIds.includes('dept-fin'));
+
+  const indexedEnvelope = { ...finEnvelope, ...accessIdx };
+
+  // 4. Visibility checks: unrelated HR employee ('own') CANNOT see Finance/Procurement envelope
+  assert.equal(
+    canUserViewEnvelope(
+      indexedEnvelope,
+      {
+        uid: 'uid-hr-emp',
+        role: 'employee',
+        departmentId: 'dept-hr',
+        departmentName: 'الموارد البشرية',
+        accountStatus: 'active',
+        envelopeVisibility: 'own',
+      },
+      mockDirectory
+    ),
+    false
+  );
+
+  // Active delegate CAN see it even with 'own' visibility
+  assert.equal(
+    canUserViewEnvelope(
+      indexedEnvelope,
+      {
+        uid: 'uid-del',
+        role: 'employee',
+        departmentId: 'dept-other',
+        departmentName: 'أخرى',
+        accountStatus: 'active',
+        envelopeVisibility: 'own',
+      },
+      mockDirectory
+    ),
+    true
+  );
+
+  // Procurement manager ('department') CAN see it, HR manager ('department') CANNOT
+  assert.equal(
+    canUserViewEnvelope(
+      indexedEnvelope,
+      {
+        uid: 'uid-proc-mgr',
+        role: 'manager',
+        departmentId: 'dept-proc',
+        departmentName: 'إدارة المشتريات',
+        accountStatus: 'active',
+        envelopeVisibility: 'department',
+      },
+      mockDirectory
+    ),
+    true
+  );
+  assert.equal(
+    canUserViewEnvelope(
+      indexedEnvelope,
+      {
+        uid: 'uid-hr-mgr',
+        role: 'manager',
+        departmentId: 'dept-hr',
+        departmentName: 'الموارد البشرية',
+        accountStatus: 'active',
+        envelopeVisibility: 'department',
+      },
+      mockDirectory
+    ),
+    false
+  );
+
+  // System Admin ('all') ALWAYS sees all org envelopes
+  assert.equal(
+    canUserViewEnvelope(
+      indexedEnvelope,
+      {
+        uid: 'uid-admin',
+        role: 'admin',
+        departmentId: 'dept-ops',
+        departmentName: 'العمليات',
+        accountStatus: 'active',
+      },
+      mockDirectory
+    ),
+    true
+  );
+});
+
+test('member deletion guard lets System Admin delete any other member while blocking self-deletion and non-admins', () => {
+  const adminUser = { uid: 'uid-admin', role: 'admin' as const, accountStatus: 'active' as const };
+  const delegatedMgr = { uid: 'uid-mgr', role: 'manager' as const, accountStatus: 'active' as const };
+  const employee = { uid: 'uid-emp', role: 'employee' as const, accountStatus: 'active' as const };
+
+  assert.equal(canDeleteMember({ memberId: 'mem-1', uid: 'uid-emp' }, adminUser), true);
+  assert.equal(canDeleteMember({ memberId: 'mem-seed-only' }, adminUser), true);
+  assert.equal(canDeleteMember({ memberId: 'uid-admin', uid: 'uid-admin' }, adminUser), false);
+  assert.equal(canDeleteMember({ memberId: 'mem-x', uid: 'uid-admin' }, adminUser), false);
+  assert.equal(canDeleteMember({ memberId: 'mem-1', uid: 'uid-emp' }, delegatedMgr), false);
+  assert.equal(canDeleteMember({ memberId: 'mem-1', uid: 'uid-mgr' }, employee), false);
+  assert.equal(canDeleteMember({ memberId: 'mem-1' }, null), false);
+});
+
+test('all sequential signers (Omar, Abdulrahman, Ali) are indexed and can view the transaction while waiting for their turn, including name fallback and backfill detection', () => {
+  const dir: DirectoryMember[] = [
+    {
+      memberId: 'uid-omar',
+      uid: 'uid-omar',
+      orgId: 'afaq-corp',
+      name: 'عمر',
+      roleTitle: 'موظف',
+      departmentId: 'dept-ops',
+      departmentName: 'العمليات',
+      role: 'employee',
+      signatureStatus: 'approved',
+      updatedAt: '2026-12-06T00:00:00.000Z',
+    },
+    {
+      memberId: 'uid-abdulrahman',
+      uid: 'uid-abdulrahman',
+      orgId: 'afaq-corp',
+      name: 'عبدالرحمن',
+      roleTitle: 'مشرف',
+      departmentId: 'dept-hr',
+      departmentName: 'الموارد البشرية',
+      role: 'supervisor',
+      signatureStatus: 'approved',
+      updatedAt: '2026-12-06T00:00:00.000Z',
+    },
+    {
+      memberId: 'uid-ali',
+      uid: 'uid-ali',
+      orgId: 'afaq-corp',
+      name: 'علي',
+      roleTitle: 'مدير',
+      departmentId: 'dept-fin',
+      departmentName: 'المالية',
+      role: 'employee',
+      signatureStatus: 'approved',
+      updatedAt: '2026-12-06T00:00:00.000Z',
+    },
+  ];
+
+  // Test Arabic name normalization
+  assert.equal(normalizePersonName('أحمد  السالم'), normalizePersonName('احمد السالم'));
+  assert.equal(normalizePersonName('نورة'), normalizePersonName('نوره'));
+
+  // Simulate DOC-2026-6438 created by Admin with 3 signers (one matched via name fallback without memberId)
+  const docEnv = {
+    createdByUid: 'uid-admin',
+    signers: [
+      makeSigner({ id: 's-1', memberId: 'uid-omar', name: 'عمر', order: 1, status: 'active' }),
+      makeSigner({ id: 's-2', memberId: 'uid-abdulrahman', name: 'عبدالرحمن', order: 2, status: 'waiting' }),
+      makeSigner({ id: 's-3', memberId: undefined, name: 'علي', order: 3, status: 'waiting' }),
+    ],
+    participantUids: ['uid-admin'], // Simulate legacy/incomplete Firestore doc missing signers
+    departmentIds: [],
+  };
+
+  // Backfill detector catches all 3 missing signers immediately
+  const missing = computeMissingEnvelopeAccessIndex(docEnv, dir);
+  assert.equal(missing.needsSync, true);
+  assert.ok(missing.participantUids.includes('uid-admin'));
+  assert.ok(missing.participantUids.includes('uid-omar'));
+  assert.ok(missing.participantUids.includes('uid-abdulrahman'));
+  assert.ok(missing.participantUids.includes('uid-ali'));
+
+  // After syncing, needsSync becomes false (zero redundant Firestore writes)
+  const syncedEnv = {
+    ...docEnv,
+    participantUids: missing.participantUids,
+    departmentIds: missing.departmentIds,
+  };
+  assert.equal(computeMissingEnvelopeAccessIndex(syncedEnv, dir).needsSync, false);
+
+  // All 3 signers (even #2 and #3 who are waiting for their turn) can view the transaction with 'own' visibility
+  for (const uid of ['uid-omar', 'uid-abdulrahman', 'uid-ali']) {
+    assert.equal(
+      canUserViewEnvelope(
+        syncedEnv,
+        {
+          uid,
+          role: 'employee',
+          departmentId: 'dept-unrelated',
+          departmentName: 'أخرى',
+          accountStatus: 'active',
+          envelopeVisibility: 'own',
+        },
+        dir
+      ),
+      true
+    );
+  }
+
+  // An unrelated employee still CANNOT see the transaction
+  assert.equal(
+    canUserViewEnvelope(
+      syncedEnv,
+      {
+        uid: 'uid-stranger',
+        role: 'employee',
+        departmentId: 'dept-unrelated',
+        departmentName: 'أخرى',
+        accountStatus: 'active',
+        envelopeVisibility: 'own',
+      },
+      dir
+    ),
+    false
+  );
+});
+
+
 
 

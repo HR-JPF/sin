@@ -17,6 +17,9 @@ import { TemplateFieldsEditorModal } from './TemplateFieldsEditorModal';
 
 interface TemplatesViewProps {
   templates: WordTemplate[];
+  isFullAdmin?: boolean;
+  canManageTemplates?: boolean;
+  canCreateEnvelopes?: boolean;
   onUseTemplate: (template: WordTemplate) => void;
   onAddTemplate: (template: WordTemplate) => void;
   onUpdateTemplate: (template: WordTemplate) => void;
@@ -25,6 +28,9 @@ interface TemplatesViewProps {
 
 export function TemplatesView({
   templates,
+  isFullAdmin = false,
+  canManageTemplates = true,
+  canCreateEnvelopes = true,
   onUseTemplate,
   onAddTemplate,
   onUpdateTemplate,
@@ -34,6 +40,7 @@ export function TemplatesView({
   const [categoryFilter, setCategoryFilter] = useState('الكل');
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [editingTemplate, setEditingTemplate] = useState<WordTemplate | null>(null);
+  const [confirmDeleteTpl, setConfirmDeleteTpl] = useState<WordTemplate | null>(null);
   const [uploadingDocx, setUploadingDocx] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
 
@@ -148,26 +155,28 @@ export function TemplatesView({
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
-          <label className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap">
-            <FileUp className="h-4 w-4 text-[#0F766E]" />
-            <span>{uploadingDocx ? 'جاري استيراد ملف وورد...' : 'استيراد ملف Word (.docx)'}</span>
-            <input
-              type="file"
-              accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-              onChange={handleImportDocxTemplate}
-              className="sr-only"
-            />
-          </label>
-          <button
-            type="button"
-            onClick={() => setShowCreateModal(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F766E] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0D5C56] cursor-pointer whitespace-nowrap"
-          >
-            <Plus className="h-4 w-4" />
-            <span>تعريف قالب جديد</span>
-          </button>
-        </div>
+        {canManageTemplates && (
+          <div className="flex flex-wrap items-center gap-2.5">
+            <label className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap">
+              <FileUp className="h-4 w-4 text-[#0F766E]" />
+              <span>{uploadingDocx ? 'جاري استيراد ملف وورد...' : 'استيراد ملف Word (.docx)'}</span>
+              <input
+                type="file"
+                accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                onChange={handleImportDocxTemplate}
+                className="sr-only"
+              />
+            </label>
+            <button
+              type="button"
+              onClick={() => setShowCreateModal(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F766E] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0D5C56] cursor-pointer whitespace-nowrap"
+            >
+              <Plus className="h-4 w-4" />
+              <span>تعريف قالب جديد</span>
+            </button>
+          </div>
+        )}
       </div>
 
       {uploadError && (
@@ -231,10 +240,12 @@ export function TemplatesView({
                     </>
                   )}
                 </div>
-                {tpl.sourceType !== 'builtin' && (
+                {(isFullAdmin || (canManageTemplates && tpl.sourceType !== 'builtin')) && (
                   <button
                     type="button"
-                    onClick={() => onDeleteTemplate(tpl.id)}
+                    data-testid={`delete-template-${tpl.id}`}
+                    onClick={() => setConfirmDeleteTpl(tpl)}
+                    title="حذف القالب نهائياً"
                     aria-label={`حذف قالب ${tpl.title}`}
                     className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer"
                   >
@@ -272,7 +283,7 @@ export function TemplatesView({
               </span>
 
               <div className="flex items-center gap-2">
-                {tpl.variables.length > 0 && (
+                {canManageTemplates && tpl.variables.length > 0 && (
                   <button
                     type="button"
                     data-testid={`edit-template-fields-${tpl.id}`}
@@ -284,15 +295,17 @@ export function TemplatesView({
                   </button>
                 )}
 
-                <button
-                  type="button"
-                  data-testid={`use-template-${tpl.id}`}
-                  onClick={() => onUseTemplate(tpl)}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F766E] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#0D5C56] cursor-pointer whitespace-nowrap"
-                >
-                  <span>استخدام القالب</span>
-                  <ArrowLeft className="h-3.5 w-3.5" />
-                </button>
+                {canCreateEnvelopes && (
+                  <button
+                    type="button"
+                    data-testid={`use-template-${tpl.id}`}
+                    onClick={() => onUseTemplate(tpl)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F766E] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#0D5C56] cursor-pointer whitespace-nowrap"
+                  >
+                    <span>استخدام القالب</span>
+                    <ArrowLeft className="h-3.5 w-3.5" />
+                  </button>
+                )}
               </div>
             </div>
           </article>
@@ -429,6 +442,45 @@ export function TemplatesView({
             setEditingTemplate(null);
           }}
         />
+      )}
+      {/* Delete Template Confirmation Modal */}
+      {confirmDeleteTpl && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-tpl-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
+        >
+          <div className="w-full max-w-md rounded-xl bg-white border border-slate-200 p-6 space-y-4">
+            <h3 id="delete-tpl-title" className="text-base font-bold text-slate-900">
+              تأكيد حذف القالب
+            </h3>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              هل أنت متأكد من حذف القالب «<strong>{confirmDeleteTpl.title}</strong>» نهائياً؟ لن
+              تتأثر المعاملات السابقة التي أُنشئت منه.
+            </p>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteTpl(null)}
+                className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                إلغاء
+              </button>
+              <button
+                type="button"
+                data-testid="confirm-delete-template-btn"
+                onClick={() => {
+                  onDeleteTemplate(confirmDeleteTpl.id);
+                  setConfirmDeleteTpl(null);
+                }}
+                className="rounded-lg bg-rose-600 hover:bg-rose-700 px-4 py-2 text-xs font-semibold text-white cursor-pointer"
+              >
+                حذف القالب نهائياً
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

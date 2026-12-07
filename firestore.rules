@@ -43,13 +43,82 @@ service cloud.firestore {
       );
     }
 
+    function hasActiveUserDoc() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        (!('accountStatus' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data) ||
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.accountStatus == 'active');
+    }
+
+    function currentUserDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
     function canManageMembers() {
       return isAdmin() || (
-        isSignedIn() &&
-        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.canManageMembers == true &&
-        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.accountStatus == 'active'
+        hasActiveUserDoc() &&
+        ('canManageMembers' in currentUserDoc()) &&
+        currentUserDoc().canManageMembers == true
       );
+    }
+
+    function canCreateEnvelopesUser() {
+      return isAdmin() || (
+        hasActiveUserDoc() &&
+        (!('canCreateEnvelopes' in currentUserDoc()) || currentUserDoc().canCreateEnvelopes == true)
+      );
+    }
+
+    function canManageTemplatesUser() {
+      return isAdmin() || (
+        hasActiveUserDoc() && (
+          (('canManageTemplates' in currentUserDoc()) && currentUserDoc().canManageTemplates == true) ||
+          (!('canManageTemplates' in currentUserDoc()) && currentUserDoc().role in ['manager', 'supervisor'])
+        )
+      );
+    }
+
+    function canManageWorkflowsUser() {
+      return isAdmin() || (
+        hasActiveUserDoc() && (
+          (('canManageWorkflows' in currentUserDoc()) && currentUserDoc().canManageWorkflows == true) ||
+          (!('canManageWorkflows' in currentUserDoc()) && currentUserDoc().role in ['manager', 'supervisor'])
+        )
+      );
+    }
+
+    function canReadAllEnvelopes() {
+      return isAdmin() || (
+        hasActiveUserDoc() &&
+        ('envelopeVisibility' in currentUserDoc()) &&
+        currentUserDoc().envelopeVisibility == 'all'
+      );
+    }
+
+    function hasDepartmentEnvelopeVisibility() {
+      return hasActiveUserDoc() &&
+        (
+          (('envelopeVisibility' in currentUserDoc()) && currentUserDoc().envelopeVisibility == 'department') ||
+          (!('envelopeVisibility' in currentUserDoc()) && currentUserDoc().role in ['manager', 'supervisor'])
+        ) &&
+        ('departmentId' in currentUserDoc());
+    }
+
+    function canReadDepartmentEnvelopes(data) {
+      return hasDepartmentEnvelopeVisibility() &&
+        ('departmentIds' in data) &&
+        currentUserDoc().departmentId in data.departmentIds;
+    }
+
+    function isEnvelopeParticipant(data) {
+      return isSignedIn() && (
+        data.createdByUid == request.auth.uid ||
+        (('participantUids' in data) && request.auth.uid in data.participantUids)
+      );
+    }
+
+    function canViewEnvelopeData(data) {
+      return isEnvelopeParticipant(data) || canReadAllEnvelopes() || canReadDepartmentEnvelopes(data);
     }
 
     function isOrgResource(data) {
@@ -58,6 +127,10 @@ service cloud.firestore {
 
     function isValidRole(role) {
       return role in ['admin', 'manager', 'supervisor', 'employee'];
+    }
+
+    function isValidVisibility(scope) {
+      return scope in ['own', 'department', 'all'];
     }
 
     function isValidAccountStatus(status) {
@@ -71,7 +144,9 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'uid', 'orgId', 'name', 'email', 'phone', 'roleTitle', 'employeeNumber',
-          'departmentId', 'departmentName', 'role', 'canManageMembers', 'accountStatus',
+          'departmentId', 'departmentName', 'role', 'envelopeVisibility',
+          'canCreateEnvelopes', 'canManageTemplates', 'canManageWorkflows',
+          'canManageMembers', 'accountStatus',
           'mustChangePassword', 'passwordChangedAt',
           'inviteToken', 'signatureDeclarationAcceptedAt', 'signatureStatus',
           'approvedSignatureUrl', 'pendingSignatureUrl',
@@ -88,6 +163,10 @@ service cloud.firestore {
         (!('departmentId' in data) || (data.departmentId is string && data.departmentId.size() <= 128)) &&
         (!('departmentName' in data) || (data.departmentName is string && data.departmentName.size() <= 120)) &&
         isValidRole(data.role) &&
+        (!('envelopeVisibility' in data) || isValidVisibility(data.envelopeVisibility)) &&
+        (!('canCreateEnvelopes' in data) || data.canCreateEnvelopes is bool) &&
+        (!('canManageTemplates' in data) || data.canManageTemplates is bool) &&
+        (!('canManageWorkflows' in data) || data.canManageWorkflows is bool) &&
         (!('canManageMembers' in data) || data.canManageMembers is bool) &&
         (!('accountStatus' in data) || isValidAccountStatus(data.accountStatus)) &&
         (!('mustChangePassword' in data) || data.mustChangePassword is bool) &&
@@ -112,8 +191,9 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'memberId', 'orgId', 'uid', 'name', 'roleTitle', 'employeeNumber',
-          'departmentId', 'departmentName', 'role', 'canManageMembers',
-          'accountStatus', 'mustChangePassword', 'signatureStatus',
+          'departmentId', 'departmentName', 'role', 'envelopeVisibility',
+          'canCreateEnvelopes', 'canManageTemplates', 'canManageWorkflows',
+          'canManageMembers', 'accountStatus', 'mustChangePassword', 'signatureStatus',
           'approvedSignatureUrl', 'delegationActive', 'delegateMemberId',
           'delegateName', 'delegationStart', 'delegationEnd', 'updatedAt'
         ]) &&
@@ -126,6 +206,10 @@ service cloud.firestore {
         data.departmentId is string && data.departmentId.size() <= 128 &&
         data.departmentName is string && data.departmentName.size() <= 120 &&
         isValidRole(data.role) &&
+        (!('envelopeVisibility' in data) || isValidVisibility(data.envelopeVisibility)) &&
+        (!('canCreateEnvelopes' in data) || data.canCreateEnvelopes is bool) &&
+        (!('canManageTemplates' in data) || data.canManageTemplates is bool) &&
+        (!('canManageWorkflows' in data) || data.canManageWorkflows is bool) &&
         (!('canManageMembers' in data) || data.canManageMembers is bool) &&
         (!('accountStatus' in data) || isValidAccountStatus(data.accountStatus)) &&
         (!('mustChangePassword' in data) || data.mustChangePassword is bool) &&
@@ -275,8 +359,8 @@ service cloud.firestore {
           'id', 'orgId', 'referenceNumber', 'verificationCode', 'title',
           'sourceType', 'fileName', 'templateId', 'templateVariables',
           'status', 'enforceSequence', 'slaHours', 'dueAt', 'returnReason',
-          'createdByUid', 'createdBy', 'pageCount', 'signers', 'fields',
-          'notes', 'events', 'createdAt', 'updatedAt'
+          'createdByUid', 'createdBy', 'pageCount', 'departmentIds', 'participantUids',
+          'signers', 'fields', 'notes', 'events', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) &&
         isOrgResource(data) &&
@@ -295,6 +379,8 @@ service cloud.firestore {
         isValidId(data.createdByUid) &&
         (!('createdBy' in data) || (data.createdBy is string && data.createdBy.size() <= 120)) &&
         (!('pageCount' in data) || (data.pageCount is number && data.pageCount >= 1 && data.pageCount <= 25)) &&
+        (!('departmentIds' in data) || (data.departmentIds is list && data.departmentIds.size() <= 12 && (data.departmentIds.size() == 0 || data.departmentIds[0] is string))) &&
+        (!('participantUids' in data) || (data.participantUids is list && data.participantUids.size() <= 25 && (data.participantUids.size() == 0 || data.participantUids[0] is string))) &&
         data.signers is list && data.signers.size() <= 20 && (data.signers.size() == 0 || data.signers[0] is map) &&
         data.fields is list && data.fields.size() <= 60 && (data.fields.size() == 0 || data.fields[0] is map) &&
         data.notes is list && data.notes.size() <= 40 && (data.notes.size() == 0 || data.notes[0] is map) &&
@@ -434,6 +520,7 @@ service cloud.firestore {
             canManageMembers() &&
             incoming().role != 'admin' &&
             (!('canManageMembers' in incoming()) || incoming().canManageMembers == false) &&
+            (!('envelopeVisibility' in incoming()) || incoming().envelopeVisibility in ['own', 'department']) &&
             incoming().signatureStatus == 'unregistered' &&
             !('approvedSignatureUrl' in incoming())
           )
@@ -447,18 +534,18 @@ service cloud.firestore {
           isAdmin() || (
             // Action 1: Owner completing mandatory first-login password change
             isOwner(userId) &&
-            existing().mustChangePassword == true &&
+            (!('mustChangePassword' in existing()) || existing().mustChangePassword == true) &&
             incoming().mustChangePassword == false &&
             incoming().role == existing().role &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'mustChangePassword', 'passwordChangedAt', 'updatedAt'
             ])
           ) || (
-            // Action 2: Owner updating own safe profile & delegation settings
+            // Action 2: Owner updating own safe profile, phone, voluntary passwordChangedAt, & delegation settings
             isOwner(userId) &&
             incoming().role == existing().role &&
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'name', 'phone', 'roleTitle', 'employeeNumber',
+              'name', 'phone', 'roleTitle', 'employeeNumber', 'passwordChangedAt',
               'delegationActive', 'delegateUid', 'delegateName',
               'delegationStart', 'delegationEnd', 'updatedAt'
             ])
@@ -493,6 +580,7 @@ service cloud.firestore {
             canManageMembers() &&
             incoming().role != 'admin' &&
             (!('canManageMembers' in incoming()) || incoming().canManageMembers == false) &&
+            (!('envelopeVisibility' in incoming()) || incoming().envelopeVisibility in ['own', 'department']) &&
             incoming().signatureStatus == 'unregistered' &&
             !('approvedSignatureUrl' in incoming())
           )
@@ -515,7 +603,7 @@ service cloud.firestore {
             // Action 2: Owner clearing mustChangePassword flag after first-login password change
             (isOwner(memberId) || (isSignedIn() && 'uid' in existing() && existing().uid == request.auth.uid)) &&
             incoming().role == existing().role &&
-            existing().mustChangePassword == true &&
+            (!('mustChangePassword' in existing()) || existing().mustChangePassword == true) &&
             incoming().mustChangePassword == false &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'mustChangePassword', 'updatedAt'
@@ -574,8 +662,9 @@ service cloud.firestore {
       allow get: if isValidId(requestId) && isSignedIn() && (
         existing().userId == request.auth.uid || isAdmin()
       );
-      allow list: if isSignedIn() && isOrgResource(resource.data) && (
-        resource.data.userId == request.auth.uid || isAdmin()
+      allow list: if isSignedIn() && (
+        (isAdmin() && isOrgResource(resource.data)) ||
+        resource.data.userId == request.auth.uid
       );
 
       allow create: if isValidId(requestId) && isSignedIn() &&
@@ -604,43 +693,52 @@ service cloud.firestore {
       allow get: if isValidId(workflowId) && isSignedIn() && isOrgResource(existing());
       allow list: if isSignedIn() && isOrgResource(resource.data);
 
-      allow create: if isValidId(workflowId) && isSignedIn() &&
+      allow create: if isValidId(workflowId) && canManageWorkflowsUser() &&
         isValidApprovalWorkflow(incoming()) &&
         incoming().id == workflowId &&
         incoming().createdByUid == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
 
-      allow update: if isValidId(workflowId) && isSignedIn() &&
+      allow update: if isValidId(workflowId) && canManageWorkflowsUser() &&
         isValidApprovalWorkflow(incoming()) &&
         incoming().id == existing().id &&
         incoming().createdByUid == existing().createdByUid &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
-          isAdmin() || (
-            existing().createdByUid == request.auth.uid &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'name', 'departmentId', 'departmentName', 'description', 'enforceSequence', 'steps', 'updatedAt'
-            ])
-          )
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'departmentId', 'departmentName', 'description', 'enforceSequence', 'steps', 'updatedAt'
+          ])
         );
 
-      allow delete: if isValidId(workflowId) && isSignedIn() && (
-        isAdmin() || existing().createdByUid == request.auth.uid
+      allow delete: if isValidId(workflowId) && (
+        isAdmin() || (canManageWorkflowsUser() && existing().createdByUid == request.auth.uid)
       );
     }
 
-    // Envelopes & Document Pages Subcollection
+    // Envelopes & Document Pages Subcollection (Scoped by RBAC envelopeVisibility: own / department / all)
     match /envelopes/{envelopeId} {
-      allow get: if isValidId(envelopeId) && isSignedIn() && isOrgResource(existing());
-      allow list: if isSignedIn() && isOrgResource(resource.data);
+      allow get: if isValidId(envelopeId) && isSignedIn() &&
+        isOrgResource(existing()) &&
+        canViewEnvelopeData(existing());
+
+      // Query-provable list rules: zero extra get() calls for creator/participant queries,
+      // and no field-existence guards blocking static array-contains query verification.
+      allow list: if isSignedIn() && (
+        resource.data.createdByUid == request.auth.uid ||
+        request.auth.uid in resource.data.participantUids ||
+        (canReadAllEnvelopes() && isOrgResource(resource.data)) ||
+        (hasDepartmentEnvelopeVisibility() && currentUserDoc().departmentId in resource.data.departmentIds)
+      );
 
       allow create: if isValidId(envelopeId) && isSignedIn() &&
         isValidEnvelope(incoming()) &&
         incoming().id == envelopeId &&
         incoming().createdByUid == request.auth.uid &&
         incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
+        incoming().updatedAt == request.time &&
+        canCreateEnvelopesUser();
 
       allow update: if isValidId(envelopeId) && isSignedIn() &&
         isValidEnvelope(incoming()) &&
@@ -657,31 +755,38 @@ service cloud.firestore {
                 incoming().diff(existing()).affectedKeys().hasOnly([
                   'title', 'sourceType', 'fileName', 'templateId', 'templateVariables',
                   'status', 'enforceSequence', 'slaHours', 'dueAt', 'returnReason',
-                  'pageCount', 'signers', 'fields', 'notes', 'events', 'updatedAt'
+                  'pageCount', 'departmentIds', 'participantUids', 'signers', 'fields',
+                  'notes', 'events', 'updatedAt'
                 ])
               ) ||
-              // Action 2: Participant signing, filling their template section fields, adding notes, acknowledging, or returning/rejecting
+              // Action 2: Authorized participant signing, filling their template section fields, adding notes, acknowledging, or returning/rejecting
               (existing().status == 'in_progress' &&
+                canViewEnvelopeData(existing()) &&
                 incoming().diff(existing()).affectedKeys().hasOnly([
-                  'status', 'returnReason', 'templateVariables', 'signers', 'fields', 'notes', 'events', 'updatedAt'
+                  'status', 'returnReason', 'templateVariables', 'departmentIds',
+                  'participantUids', 'signers', 'fields', 'notes', 'events', 'updatedAt'
                 ])
               )
             )
           )
         );
 
-      // Draft-Only Deletion Rule
-      allow delete: if isValidId(envelopeId) && isSignedIn() &&
-        existing().status == 'draft' && (
-          existing().createdByUid == request.auth.uid || isAdmin()
-        );
+      // Admin can delete any transaction (including demo/test transactions); non-admins only their own drafts
+      allow delete: if isValidId(envelopeId) && isSignedIn() && (
+        isAdmin() || (
+          existing().status == 'draft' &&
+          existing().createdByUid == request.auth.uid
+        )
+      );
 
       // Pillar 1: Master Gate subcollection for heavy PDF/Image pages
       match /pages/{pageId} {
         allow get: if isValidId(envelopeId) && isValidId(pageId) && isSignedIn() &&
-          isOrgResource(get(/databases/$(database)/documents/envelopes/$(envelopeId)).data);
+          isOrgResource(get(/databases/$(database)/documents/envelopes/$(envelopeId)).data) &&
+          canViewEnvelopeData(get(/databases/$(database)/documents/envelopes/$(envelopeId)).data);
         allow list: if isValidId(envelopeId) && isSignedIn() &&
-          isOrgResource(get(/databases/$(database)/documents/envelopes/$(envelopeId)).data);
+          isOrgResource(get(/databases/$(database)/documents/envelopes/$(envelopeId)).data) &&
+          canViewEnvelopeData(get(/databases/$(database)/documents/envelopes/$(envelopeId)).data);
         allow create, update: if isValidId(envelopeId) && isValidId(pageId) && isSignedIn() &&
           isValidEnvelopePage(incoming()) &&
           (
@@ -713,24 +818,29 @@ service cloud.firestore {
     match /templates/{templateId} {
       allow get: if isValidId(templateId) && isSignedIn() && isOrgResource(existing());
       allow list: if isSignedIn() && isOrgResource(resource.data);
-      allow create: if isValidId(templateId) && isSignedIn() &&
+      allow create: if isValidId(templateId) && canManageTemplatesUser() &&
         isValidTemplate(incoming()) &&
         incoming().id == templateId &&
         incoming().createdByUid == request.auth.uid &&
         incoming().updatedAt == request.time;
-      allow update: if isValidId(templateId) && isSignedIn() &&
+      allow update: if isValidId(templateId) && canManageTemplatesUser() &&
         isValidTemplate(incoming()) &&
         incoming().id == existing().id &&
-        incoming().updatedAt == request.time &&
-        (isAdmin() || existing().createdByUid == request.auth.uid);
-      allow delete: if isValidId(templateId) && isSignedIn() &&
-        (isAdmin() || existing().createdByUid == request.auth.uid);
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(templateId) && (
+        isAdmin() || (canManageTemplatesUser() && existing().createdByUid == request.auth.uid)
+      );
     }
 
-    // WhatsApp Notification Logs
+    // WhatsApp Notification Logs (Admin sees all; regular users see only their own sent logs)
     match /whatsappLogs/{logId} {
-      allow get: if isValidId(logId) && isSignedIn() && isOrgResource(existing());
-      allow list: if isSignedIn() && isOrgResource(resource.data);
+      allow get: if isValidId(logId) && isSignedIn() && isOrgResource(existing()) && (
+        isAdmin() || existing().createdByUid == request.auth.uid
+      );
+      allow list: if isSignedIn() && (
+        (isAdmin() && isOrgResource(resource.data)) ||
+        resource.data.createdByUid == request.auth.uid
+      );
       allow create: if isValidId(logId) && isSignedIn() &&
         isValidWhatsAppLog(incoming()) &&
         incoming().id == logId &&

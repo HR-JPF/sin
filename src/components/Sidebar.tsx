@@ -12,7 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import type { UserProfile } from '../types';
-import { getRoleLabel } from '../utils/workflow';
+import { getEffectiveUserPermissions, getRoleLabel } from '../utils/workflow';
 
 export type NavTab =
   | 'dashboard'
@@ -30,7 +30,6 @@ interface SidebarProps {
   currentUser: UserProfile;
   authMode: 'firebase' | 'demo';
   onLogout: () => void;
-  onSwitchDemoRole?: () => void;
   counts: {
     inProgress: number;
     templates: number;
@@ -49,7 +48,6 @@ export function Sidebar({
   currentUser,
   authMode,
   onLogout,
-  onSwitchDemoRole,
   counts,
   mobileOpen,
   onCloseMobile,
@@ -130,19 +128,21 @@ export function Sidebar({
       </div>
 
       {/* Primary New Envelope Action */}
-      <div className="p-4">
-        <button
-          type="button"
-          onClick={() => {
-            onNewEnvelope();
-            onCloseMobile();
-          }}
-          className="w-full flex items-center justify-center gap-2 rounded-lg bg-[#0F766E] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#0D5C56] transition-colors cursor-pointer whitespace-nowrap"
-        >
-          <Plus className="h-4 w-4 shrink-0" />
-          <span>معاملة توقيع جديدة</span>
-        </button>
-      </div>
+      {getEffectiveUserPermissions(currentUser).canCreateEnvelopes && (
+        <div className="p-4">
+          <button
+            type="button"
+            onClick={() => {
+              onNewEnvelope();
+              onCloseMobile();
+            }}
+            className="w-full flex items-center justify-center gap-2 rounded-lg bg-[#0F766E] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#0D5C56] transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <Plus className="h-4 w-4 shrink-0" />
+            <span>معاملة توقيع جديدة</span>
+          </button>
+        </div>
+      )}
 
       {/* Navigation Links */}
       <nav aria-label="التنقل الرئيسي" className="flex-1 px-3 space-y-1 overflow-y-auto">
@@ -190,20 +190,6 @@ export function Sidebar({
             {currentUser.departmentName} · {getRoleLabel(currentUser.role)}
           </div>
         </div>
-
-        {authMode === 'demo' && onSwitchDemoRole && (
-          <button
-            type="button"
-            onClick={onSwitchDemoRole}
-            className="w-full rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 px-3 py-1.5 text-[11px] font-semibold text-slate-700 transition-colors cursor-pointer"
-          >
-            {currentUser.role === 'admin'
-              ? 'التبديل لمعاينة مشرف'
-              : currentUser.role === 'supervisor'
-              ? 'التبديل لمعاينة موظف'
-              : 'التبديل لمعاينة مدير نظام'}
-          </button>
-        )}
 
         <button
           type="button"

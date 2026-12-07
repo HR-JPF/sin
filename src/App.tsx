@@ -18,6 +18,7 @@ import type {
   DocumentPage,
   DocumentSourceType,
   Envelope,
+  EnvelopeVisibilityScope,
   MemberAdminInviteMeta,
   OfficialStamp,
   SignatureChangeRequest,
@@ -30,40 +31,46 @@ import type {
   WordTemplate,
 } from './types';
 import {
-  INITIAL_ADMIN_INVITE_META,
   INITIAL_APPROVAL_WORKFLOWS,
-  INITIAL_DEMO_SUPERVISOR_USER,
-  INITIAL_DEMO_USER,
   INITIAL_DEPARTMENTS,
-  INITIAL_DIRECTORY,
-  INITIAL_ENVELOPES,
-  INITIAL_SIGNATURE_REQUESTS,
   INITIAL_STAMPS,
   INITIAL_TEMPLATES,
-  INITIAL_WHATSAPP_LOGS,
 } from './data/seedData';
 import {
   buildInitialTemplateVariables,
   buildTabularDefaultFields,
   buildTemplatePage,
   buildVerificationRecord,
+  canDeleteMember,
   canUserManageMembers,
+  canUserViewEnvelope,
   clampFieldGeometry,
+  computeEnvelopeAccessIndex,
+  computeMissingEnvelopeAccessIndex,
   generateTemporaryPassword,
   generateVerificationCode,
+  getDefaultEnvelopeVisibility,
+  getEffectiveUserPermissions,
   getSignerColor,
   syncSignerTurnStatuses,
 } from './utils/workflow';
 import { exportSignedEnvelopePdf } from './utils/documentRender';
 import {
   bootstrapSignedInUser,
+  cleanupSeededDemoMembersCloud,
+  cleanupSeededDemoTransactionsCloud,
+  clearWhatsAppLogsCloud,
   completeMandatoryPasswordChangeCloud,
   deleteDepartmentCloud,
-  deleteDraftEnvelopeCloud,
+  deleteDirectoryMemberCloud,
+  deleteEnvelopeCloud,
   deleteStampCloud,
+  deleteTemplateCloud,
+  deleteWhatsAppLogCloud,
   deleteWorkflowCloud,
   loadEnvelopePagesCloud,
   provisionDirectMemberAccountCloud,
+  recordOwnPasswordChangedCloud,
   reviewSignatureRequestCloud,
   saveDepartmentCloud,
   saveDirectoryMemberCloud,
@@ -72,9 +79,14 @@ import {
   saveTemplateCloud,
   saveWhatsAppLogCloud,
   saveWorkflowCloud,
+  SEEDED_DEMO_ENVELOPE_IDS,
+  SEEDED_DEMO_MEMBER_IDS,
+  SEEDED_DEMO_WA_LOG_IDS,
   submitSignatureRequestCloud,
   subscribeOrgWorkspace,
+  syncEnvelopeAccessIndexCloud,
   updateDelegationCloud,
+  updateOwnPhoneCloud,
 } from './services/firestoreService';
 import { Sidebar, type NavTab } from './components/Sidebar';
 import { DashboardView } from './components/DashboardView';
@@ -146,16 +158,17 @@ export default function App() {
   const [signingIn, setSigningIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
+  const [hasPasswordProvider, setHasPasswordProvider] = useState(false);
   const [demoTempPasswordHint, setDemoTempPasswordHint] = useState<string | undefined>(undefined);
 
   // Navigation & UI state
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
   const [adminInitialTab, setAdminInitialTab] = useState<
-    'requests' | 'members' | 'departments' | 'stamps'
+    'requests' | 'members' | 'permissions' | 'departments' | 'stamps'
   >('members');
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [activeEnvelopeId, setActiveEnvelopeId] = useState<string>(INITIAL_ENVELOPES[0]?.id || '');
+  const [activeEnvelopeId, setActiveEnvelopeId] = useState<string>('');
   const [studioInitialMode, setStudioInitialMode] = useState<'prepare' | 'sign'>('prepare');
   const [showNewModal, setShowNewModal] = useState(false);
   const [auditEnvelope, setAuditEnvelope] = useState<Envelope | null>(null);
@@ -166,20 +179,16 @@ export default function App() {
   const [inviteModalMemberId, setInviteModalMemberId] = useState<string | null>(null);
   const [exportingPdf, setExportingPdf] = useState(false);
 
-  // Workspace Data State
+  // Workspace Data State (Production starts clean with zero demo transactions; Demo Mode populates seed data explicitly)
   const [departments, setDepartments] = useState<Department[]>(INITIAL_DEPARTMENTS);
-  const [directory, setDirectory] = useState<DirectoryMember[]>(INITIAL_DIRECTORY);
-  const [adminInviteMeta, setAdminInviteMeta] = useState<MemberAdminInviteMeta[]>(
-    INITIAL_ADMIN_INVITE_META
-  );
-  const [stamps, setStamps] = useState<OfficialStamp[]>(INITIAL_STAMPS);
-  const [signatureRequests, setSignatureRequests] = useState<SignatureChangeRequest[]>(
-    INITIAL_SIGNATURE_REQUESTS
-  );
-  const [workflows, setWorkflows] = useState<ApprovalWorkflow[]>(INITIAL_APPROVAL_WORKFLOWS);
-  const [envelopes, setEnvelopes] = useState<Envelope[]>(INITIAL_ENVELOPES);
-  const [templates, setTemplates] = useState<WordTemplate[]>(INITIAL_TEMPLATES);
-  const [whatsappLogs, setWhatsappLogs] = useState<WhatsAppLog[]>(INITIAL_WHATSAPP_LOGS);
+  const [directory, setDirectory] = useState<DirectoryMember[]>([]);
+  const [adminInviteMeta, setAdminInviteMeta] = useState<MemberAdminInviteMeta[]>([]);
+  const [stamps, setStamps] = useState<OfficialStamp[]>([]);
+  const [signatureRequests, setSignatureRequests] = useState<SignatureChangeRequest[]>([]);
+  const [workflows, setWorkflows] = useState<ApprovalWorkflow[]>([]);
+  const [envelopes, setEnvelopes] = useState<Envelope[]>([]);
+  const [templates, setTemplates] = useState<WordTemplate[]>([]);
+  const [whatsappLogs, setWhatsappLogs] = useState<WhatsAppLog[]>([]);
   const [pagesCache, setPagesCache] = useState<Record<string, DocumentPage[]>>({});
   const pagesCacheRef = useRef<Record<string, DocumentPage[]>>({});
   const [loadingPagesId, setLoadingPagesId] = useState<string | null>(null);
@@ -216,24 +225,23 @@ export default function App() {
 
   // Listen to Firebase Auth state
   useEffect(() => {
-    let workspaceUnsub: (() => void) | null = null;
-
     const unsubAuth = onAuthStateChanged(auth, async (fbUser) => {
-      if (workspaceUnsub) {
-        workspaceUnsub();
-        workspaceUnsub = null;
-      }
-
       if (!fbUser) {
         if (authModeRef.current !== 'demo') {
           setAuthMode('none');
           setCurrentUser(null);
+          setHasPasswordProvider(false);
+          setEnvelopes([]);
+          setWhatsappLogs([]);
         }
         setAuthReady(true);
         return;
       }
 
       try {
+        const isPasswordAccount = fbUser.providerData.some((p) => p.providerId === 'password');
+        setHasPasswordProvider(isPasswordAccount);
+
         const profile = await bootstrapSignedInUser(fbUser);
         if (profile.accountStatus === 'suspended') {
           await signOut(auth);
@@ -247,38 +255,6 @@ export default function App() {
         setCurrentUser(profile);
         setAuthMode('firebase');
         setAuthError(null);
-
-        workspaceUnsub = subscribeOrgWorkspace(profile, {
-          onUserProfile: async (u) => {
-            if (u.accountStatus === 'suspended') {
-              await signOut(auth);
-              setAuthMode('none');
-              setCurrentUser(null);
-              setAuthError('تم إيقاف حسابك مؤقتاً من قِبل مدير النظام. يرجى التواصل مع الإدارة.');
-              return;
-            }
-            setCurrentUser(u);
-          },
-          onDepartments: (items) => setDepartments(items),
-          onDirectory: (items) => setDirectory(items),
-          onStamps: (items) => setStamps(items),
-          onSignatureRequests: (items) => setSignatureRequests(items),
-          onWorkflows: (items) => setWorkflows(items),
-          onTemplates: (items) => setTemplates(items),
-          onEnvelopes: (items) => {
-            setEnvelopes((prev) => {
-              const prevPagesMap = new Map(
-                prev.filter((e) => e.pages.length > 0).map((e) => [e.id, e.pages])
-              );
-              return items.map((env) => ({
-                ...env,
-                pages: prevPagesMap.get(env.id) || pagesCacheRef.current[env.id] || env.pages,
-              }));
-            });
-          },
-          onWhatsappLogs: (items) => setWhatsappLogs(items),
-          onAdminInviteMeta: (items) => setAdminInviteMeta(items),
-        });
       } catch (err) {
         const msg = err instanceof Error ? err.message : '';
         if (msg === 'UNAUTHORIZED_UNREGISTERED_ACCOUNT') {
@@ -299,14 +275,95 @@ export default function App() {
 
     return () => {
       unsubAuth();
-      if (workspaceUnsub) workspaceUnsub();
     };
   }, []);
 
+  // Subscribe to live RBAC-scoped Firestore collections (re-subscribes cleanly if Admin updates role/visibility)
+  useEffect(() => {
+    if (authMode !== 'firebase' || !currentUser) return;
+
+    const unsub = subscribeOrgWorkspace(
+      currentUser,
+      {
+        onUserProfile: async (u) => {
+          if (u.accountStatus === 'suspended') {
+            await signOut(auth);
+            setAuthMode('none');
+            setCurrentUser(null);
+            setAuthError('تم إيقاف حسابك مؤقتاً من قِبل مدير النظام. يرجى التواصل مع الإدارة.');
+            return;
+          }
+          setCurrentUser(u);
+        },
+        onDepartments: (items) => setDepartments(items),
+        onDirectory: (items) => setDirectory(items),
+        onStamps: (items) => setStamps(items),
+        onSignatureRequests: (items) => setSignatureRequests(items),
+        onWorkflows: (items) => setWorkflows(items),
+        onTemplates: (items) => setTemplates(items),
+        onEnvelopes: (items) => {
+          setEnvelopes((prev) => {
+            const prevPagesMap = new Map(
+              prev.filter((e) => e.pages.length > 0).map((e) => [e.id, e.pages])
+            );
+            return items.map((env) => ({
+              ...env,
+              pages: prevPagesMap.get(env.id) || pagesCacheRef.current[env.id] || env.pages,
+            }));
+          });
+        },
+        onWhatsappLogs: (items) => setWhatsappLogs(items),
+        onAdminInviteMeta: (items) => setAdminInviteMeta(items),
+      },
+      { isPasswordUser: hasPasswordProvider }
+    );
+
+    return () => {
+      unsub();
+    };
+  }, [
+    authMode,
+    currentUser?.uid,
+    currentUser?.role,
+    currentUser?.envelopeVisibility,
+    currentUser?.departmentId,
+    currentUser?.canManageMembers,
+    hasPasswordProvider,
+  ]);
+
+  // One-time-per-session backfill of participantUids/departmentIds on existing Firestore envelopes
+  // (ensures transactions created on earlier builds or before member UID linking immediately reach all signers)
+  const syncedAccessKeysRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (authMode !== 'firebase' || !currentUser || directory.length === 0 || envelopes.length === 0) {
+      return;
+    }
+    const isAdminUser = currentUser.role === 'admin';
+    for (const env of envelopes) {
+      const canBackfill =
+        isAdminUser ||
+        (env.createdByUid === currentUser.uid &&
+          (env.status === 'draft' || env.status === 'in_progress' || env.status === 'returned'));
+      if (!canBackfill) continue;
+      const diff = computeMissingEnvelopeAccessIndex(env, directory);
+      if (!diff.needsSync) continue;
+      const syncKey = `${env.id}:${diff.participantUids.join(',')}:${diff.departmentIds.join(',')}`;
+      if (syncedAccessKeysRef.current.has(syncKey)) continue;
+      syncedAccessKeysRef.current.add(syncKey);
+      void syncEnvelopeAccessIndexCloud(env.id, diff.participantUids, diff.departmentIds);
+    }
+  }, [authMode, currentUser, directory, envelopes]);
+
+  // Strict RBAC transaction visibility scoping (applies in both Firebase & Demo mode)
+  const visibleEnvelopes = useMemo(() => {
+    if (!currentUser) return [];
+    return envelopes.filter((env) => canUserViewEnvelope(env, currentUser, directory));
+  }, [envelopes, currentUser, directory]);
+
   // Load pages subcollection lazily for the active cloud envelope (supports Desktop & Mobile)
   const resolvedActiveEnvelope = useMemo(
-    () => envelopes.find((e) => e.id === activeEnvelopeId) || envelopes[0] || null,
-    [envelopes, activeEnvelopeId]
+    () => visibleEnvelopes.find((e) => e.id === activeEnvelopeId) || visibleEnvelopes[0] || null,
+    [visibleEnvelopes, activeEnvelopeId]
   );
 
   useEffect(() => {
@@ -384,102 +441,6 @@ export default function App() {
       await sendPasswordResetEmail(auth, email);
     } catch (err) {
       throw new Error(mapAuthErrorToArabic(err));
-    }
-  };
-
-  const handleEnterDemoMode = (role: 'admin' | 'supervisor' | 'employee') => {
-    setAuthMode('demo');
-    setAuthError(null);
-    setToastMessage(null);
-    setDepartments(INITIAL_DEPARTMENTS);
-    setDirectory(INITIAL_DIRECTORY);
-    setAdminInviteMeta(INITIAL_ADMIN_INVITE_META);
-    setStamps(INITIAL_STAMPS);
-    setSignatureRequests(INITIAL_SIGNATURE_REQUESTS);
-    setWorkflows(INITIAL_APPROVAL_WORKFLOWS);
-    setTemplates(INITIAL_TEMPLATES);
-    setEnvelopes(INITIAL_ENVELOPES);
-    setWhatsappLogs(INITIAL_WHATSAPP_LOGS);
-
-    if (role === 'admin') {
-      setCurrentUser(INITIAL_DEMO_USER);
-    } else if (role === 'supervisor') {
-      setCurrentUser(INITIAL_DEMO_SUPERVISOR_USER);
-    } else {
-      const empDir = INITIAL_DIRECTORY.find((m) => m.memberId === 'mem-turki');
-      setCurrentUser({
-        uid: 'mem-turki',
-        orgId: ORG_ID,
-        name: empDir?.name || 'تركي الشمري',
-        email: 'turki@afaq-corp.sa',
-        phone: '+966531234567',
-        roleTitle: empDir?.roleTitle || 'أخصائي عمليات ومشتريات',
-        employeeNumber: empDir?.employeeNumber || 'EMP-1042',
-        departmentId: empDir?.departmentId || 'dept-proc',
-        departmentName: empDir?.departmentName || 'إدارة المشتريات',
-        role: 'employee',
-        accountStatus: 'active',
-        signatureStatus: empDir?.signatureStatus || 'pending_approval',
-        approvedSignatureUrl: empDir?.approvedSignatureUrl,
-        delegationActive: false,
-        createdAt: '2026-11-25T08:00:00.000Z',
-        updatedAt: '2026-11-25T11:30:00.000Z',
-      });
-    }
-    setActiveTab('dashboard');
-  };
-
-  const handleSwitchDemoRole = () => {
-    if (authMode !== 'demo' || !currentUser) return;
-    if (currentUser.role === 'admin') {
-      const supDir = directory.find((m) => m.memberId === 'mem-faisal');
-      const nextSup: UserProfile = {
-        ...INITIAL_DEMO_SUPERVISOR_USER,
-        canManageMembers: supDir ? Boolean(supDir.canManageMembers) : true,
-        signatureStatus: supDir?.signatureStatus || 'approved',
-        approvedSignatureUrl:
-          supDir?.approvedSignatureUrl || INITIAL_DEMO_SUPERVISOR_USER.approvedSignatureUrl,
-      };
-      setCurrentUser(nextSup);
-      if (activeTab === 'admin' && !canUserManageMembers(nextSup)) {
-        setActiveTab('dashboard');
-      }
-    } else if (currentUser.role === 'supervisor') {
-      const empDir = directory.find((m) => m.memberId === 'mem-turki');
-      const nextEmp: UserProfile = {
-        uid: 'mem-turki',
-        orgId: ORG_ID,
-        name: empDir?.name || 'تركي الشمري',
-        email: 'turki@afaq-corp.sa',
-        phone: '+966531234567',
-        roleTitle: empDir?.roleTitle || 'أخصائي عمليات ومشتريات',
-        employeeNumber: empDir?.employeeNumber || 'EMP-1042',
-        departmentId: empDir?.departmentId || 'dept-proc',
-        departmentName: empDir?.departmentName || 'إدارة المشتريات',
-        role: 'employee',
-        canManageMembers: Boolean(empDir?.canManageMembers),
-        accountStatus: 'active',
-        signatureStatus: empDir?.signatureStatus || 'pending_approval',
-        approvedSignatureUrl: empDir?.approvedSignatureUrl,
-        delegationActive: Boolean(empDir?.delegationActive),
-        delegateUid: empDir?.delegateMemberId,
-        delegateName: empDir?.delegateName,
-        delegationStart: empDir?.delegationStart,
-        delegationEnd: empDir?.delegationEnd,
-        createdAt: '2026-11-25T08:00:00.000Z',
-        updatedAt: new Date().toISOString(),
-      };
-      setCurrentUser(nextEmp);
-      if (activeTab === 'admin' && !canUserManageMembers(nextEmp)) {
-        setActiveTab('dashboard');
-      }
-    } else {
-      const admDir = directory.find((m) => m.memberId === 'mem-admin');
-      setCurrentUser({
-        ...INITIAL_DEMO_USER,
-        signatureStatus: admDir?.signatureStatus || 'approved',
-        approvedSignatureUrl: admDir?.approvedSignatureUrl || INITIAL_DEMO_USER.approvedSignatureUrl,
-      });
     }
   };
 
@@ -583,14 +544,13 @@ export default function App() {
     );
   }
 
-  // Unauthenticated -> Show LoginView (Closed Registration: no public signup)
+  // Unauthenticated -> Show LoginView (Closed Registration: no public signup or demo bypass)
   if (!currentUser || authMode === 'none') {
     return (
       <LoginView
         onGoogleSignIn={handleGoogleSignIn}
         onEmailSignIn={handleEmailSignIn}
         onForgotPassword={handleForgotPassword}
-        onEnterDemoMode={handleEnterDemoMode}
         signingIn={signingIn}
         errorMessage={authError}
       />
@@ -784,6 +744,12 @@ export default function App() {
       fields = buildTabularDefaultFields(tabularPlacements, syncedSigners, `fld-tab-${Date.now()}`);
     }
 
+    const accessIndex = computeEnvelopeAccessIndex(
+      { createdByUid: currentUser.uid, signers: syncedSigners },
+      directory,
+      currentUser.departmentId
+    );
+
     const created: Envelope = {
       id,
       orgId: ORG_ID,
@@ -802,6 +768,8 @@ export default function App() {
       createdBy: currentUser.name,
       createdAt: now,
       updatedAt: now,
+      departmentIds: accessIndex.departmentIds,
+      participantUids: accessIndex.participantUids,
       signers: syncedSigners,
       fields,
       notes: [],
@@ -828,7 +796,7 @@ export default function App() {
     setActiveTab('studio');
 
     if (authMode === 'firebase') {
-      await saveEnvelopeCloud(created, true);
+      await saveEnvelopeCloud(created, true, true, directory, currentUser.departmentId);
     }
   };
 
@@ -848,21 +816,48 @@ export default function App() {
 
   const handleUpdateEnvelope = async (updated: Envelope) => {
     const prevEnv = envelopes.find((e) => e.id === updated.id);
+    const accessIndex = computeEnvelopeAccessIndex(updated, directory, currentUser.departmentId);
+    const enrichedUpdated: Envelope = {
+      ...updated,
+      participantUids:
+        directory.length > 0
+          ? accessIndex.participantUids
+          : Array.from(
+              new Set([...(updated.participantUids || []), ...accessIndex.participantUids])
+            ).slice(0, 25),
+      departmentIds:
+        directory.length > 0
+          ? accessIndex.departmentIds
+          : Array.from(
+              new Set([...(updated.departmentIds || []), ...accessIndex.departmentIds])
+            ).slice(0, 12),
+    };
     const pagesChanged = Boolean(
-      updated.pages.length > 0 &&
-        (updated.status === 'draft' || updated.status === 'returned') &&
-        (!prevEnv || prevEnv.fileName !== updated.fileName || prevEnv.pages !== updated.pages)
+      enrichedUpdated.pages.length > 0 &&
+        (enrichedUpdated.status === 'draft' || enrichedUpdated.status === 'returned') &&
+        (!prevEnv ||
+          prevEnv.fileName !== enrichedUpdated.fileName ||
+          prevEnv.pages !== enrichedUpdated.pages)
     );
     if (pagesChanged) {
-      pagesCacheRef.current = { ...pagesCacheRef.current, [updated.id]: updated.pages };
-      setPagesCache((prev) => ({ ...prev, [updated.id]: updated.pages }));
+      pagesCacheRef.current = {
+        ...pagesCacheRef.current,
+        [enrichedUpdated.id]: enrichedUpdated.pages,
+      };
+      setPagesCache((prev) => ({ ...prev, [enrichedUpdated.id]: enrichedUpdated.pages }));
     }
-    setEnvelopes((prev) => prev.map((e) => (e.id === updated.id ? updated : e)));
-    if (auditEnvelope?.id === updated.id) {
-      setAuditEnvelope(updated);
+    setEnvelopes((prev) => prev.map((e) => (e.id === enrichedUpdated.id ? enrichedUpdated : e)));
+    if (auditEnvelope?.id === enrichedUpdated.id) {
+      setAuditEnvelope(enrichedUpdated);
     }
     if (authMode === 'firebase') {
-      await saveEnvelopeCloud(updated, false, pagesChanged);
+      await saveEnvelopeCloud(
+        enrichedUpdated,
+        false,
+        pagesChanged,
+        directory,
+        currentUser.departmentId
+      );
     }
   };
 
@@ -872,8 +867,134 @@ export default function App() {
       setActiveTab('dashboard');
     }
     if (authMode === 'firebase') {
-      await deleteDraftEnvelopeCloud(env);
+      await deleteEnvelopeCloud(env, currentUser.role === 'admin');
     }
+    showToast(`تم حذف المعاملة «${env.title}» نهائياً.`);
+  };
+
+  const handleBulkDeleteEnvelopes = async (targets: Envelope[]) => {
+    if (targets.length === 0) return;
+    const idSet = new Set(targets.map((e) => e.id));
+    if (authMode === 'firebase') {
+      for (const env of targets) {
+        await deleteEnvelopeCloud(env, currentUser.role === 'admin');
+      }
+    }
+    setEnvelopes((prev) => prev.filter((e) => !idSet.has(e.id)));
+    if (activeEnvelopeId && idSet.has(activeEnvelopeId)) {
+      setActiveTab('dashboard');
+    }
+    showToast(`تم حذف ${targets.length} معاملات نهائياً.`);
+  };
+
+  const handlePurgeDemoTransactions = async () => {
+    const demoIdSet = new Set<string>(SEEDED_DEMO_ENVELOPE_IDS);
+    const demoWaSet = new Set<string>(SEEDED_DEMO_WA_LOG_IDS);
+    if (authMode === 'firebase') {
+      await cleanupSeededDemoTransactionsCloud();
+    }
+    setEnvelopes((prev) => prev.filter((e) => !demoIdSet.has(e.id)));
+    setWhatsappLogs((prev) => prev.filter((l) => !demoWaSet.has(l.id)));
+    showToast('تم حذف جميع المعاملات التجريبية الافتراضية بنجاح.');
+  };
+
+  const handlePurgeAllEnvelopes = async () => {
+    await handleBulkDeleteEnvelopes(envelopes);
+  };
+
+  const handleDeleteMember = async (member: DirectoryMember) => {
+    if (!canDeleteMember(member, currentUser)) return;
+    if (authMode === 'firebase') {
+      await deleteDirectoryMemberCloud(member, currentUser.uid);
+    }
+    setDirectory((prev) => prev.filter((m) => m.memberId !== member.memberId));
+    setAdminInviteMeta((prev) => prev.filter((m) => m.memberId !== member.memberId));
+    setSignatureRequests((prev) =>
+      prev.filter((r) => r.userId !== member.memberId && (!member.uid || r.userId !== member.uid))
+    );
+    showToast(`تم حذف العضو «${member.name}» نهائياً ومنع دخوله للمنصة.`);
+  };
+
+  const handlePurgeDemoMembers = async () => {
+    const demoMemberSet = new Set<string>(SEEDED_DEMO_MEMBER_IDS);
+    if (authMode === 'firebase') {
+      await cleanupSeededDemoMembersCloud(currentUser.uid);
+    }
+    setDirectory((prev) =>
+      prev.filter((m) => !demoMemberSet.has(m.memberId) || m.uid === currentUser.uid || m.memberId === currentUser.uid)
+    );
+    setAdminInviteMeta((prev) => prev.filter((m) => !demoMemberSet.has(m.memberId)));
+    setSignatureRequests((prev) => prev.filter((r) => !demoMemberSet.has(r.userId)));
+    showToast('تم حذف جميع الأعضاء التجريبيين الافتراضيين بنجاح.');
+  };
+
+  const handleDeleteTemplate = async (templateId: string) => {
+    if (authMode === 'firebase') {
+      await deleteTemplateCloud(templateId);
+    }
+    setTemplates((prev) => prev.filter((t) => t.id !== templateId));
+    showToast('تم حذف القالب نهائياً.');
+  };
+
+  const handleDeleteWhatsAppLog = async (logId: string) => {
+    if (authMode === 'firebase') {
+      await deleteWhatsAppLogCloud(logId);
+    }
+    setWhatsappLogs((prev) => prev.filter((l) => l.id !== logId));
+    showToast('تم حذف سجل إشعار الواتساب.');
+  };
+
+  const handleClearWhatsAppLogs = async () => {
+    const ids = whatsappLogs.map((l) => l.id);
+    if (authMode === 'firebase' && ids.length > 0) {
+      await clearWhatsAppLogsCloud(ids);
+    }
+    setWhatsappLogs([]);
+    showToast('تم مسح سجل إشعارات الواتساب بالكامل.');
+  };
+
+  const handleUpdateOwnPhone = async (phone: string) => {
+    const cleanPhone = phone.trim();
+    const nowIso = new Date().toISOString();
+    if (authMode === 'firebase') {
+      await updateOwnPhoneCloud(currentUser.uid, cleanPhone);
+    }
+    setCurrentUser((prev) => (prev ? { ...prev, phone: cleanPhone, updatedAt: nowIso } : prev));
+    setDirectory((prev) =>
+      prev.map((m) =>
+        m.uid === currentUser.uid || m.memberId === currentUser.uid
+          ? { ...m, phone: cleanPhone, updatedAt: nowIso }
+          : m
+      )
+    );
+    showToast('تم تحديث رقم الجوال بنجاح.');
+  };
+
+  const handleVoluntaryChangePassword = async (
+    currentPasswordInput: string,
+    newPasswordInput: string
+  ) => {
+    const nowIso = new Date().toISOString();
+    if (authMode === 'firebase') {
+      const fbUser = auth.currentUser;
+      if (!fbUser || !fbUser.email) {
+        throw new Error('انتهت جلسة تسجيل الدخول. يرجى تسجيل الدخول مرة أخرى.');
+      }
+      try {
+        const credential = EmailAuthProvider.credential(fbUser.email, currentPasswordInput);
+        await reauthenticateWithCredential(fbUser, credential);
+        await updatePassword(fbUser, newPasswordInput);
+        await recordOwnPasswordChangedCloud(currentUser);
+      } catch (err) {
+        throw new Error(mapAuthErrorToArabic(err));
+      }
+    }
+    setCurrentUser((prev) =>
+      prev
+        ? { ...prev, mustChangePassword: false, passwordChangedAt: nowIso, updatedAt: nowIso }
+        : prev
+    );
+    showToast('تم تغيير كلمة المرور بنجاح.');
   };
 
   const handleLogWhatsAppDispatched = async (
@@ -911,7 +1032,7 @@ export default function App() {
     if (authMode === 'firebase') {
       await saveWhatsAppLogCloud(log, currentUser.uid);
       if (targetUpdated) {
-        await saveEnvelopeCloud(targetUpdated, false);
+        await saveEnvelopeCloud(targetUpdated, false, false, directory, currentUser.departmentId);
       }
     }
   };
@@ -1083,6 +1204,7 @@ export default function App() {
     departmentId: string;
     departmentName: string;
     role: UserRole;
+    envelopeVisibility?: EnvelopeVisibilityScope;
     canManageMembers?: boolean;
     phone: string;
     email: string;
@@ -1091,6 +1213,12 @@ export default function App() {
     const assignedRole =
       !isCreatorAdmin && payload.role === 'admin' ? 'manager' : payload.role;
     const assignedCanManage = isCreatorAdmin ? Boolean(payload.canManageMembers) : false;
+    const assignedVisibility =
+      assignedRole === 'admin'
+        ? 'all'
+        : !isCreatorAdmin && payload.envelopeVisibility === 'all'
+        ? 'department'
+        : payload.envelopeVisibility || getDefaultEnvelopeVisibility(assignedRole);
 
     if (authMode === 'firebase') {
       try {
@@ -1102,6 +1230,7 @@ export default function App() {
           departmentId: payload.departmentId,
           departmentName: payload.departmentName,
           role: assignedRole,
+          envelopeVisibility: assignedVisibility,
           canManageMembers: assignedCanManage,
           phone: payload.phone,
           email: payload.email,
@@ -1123,6 +1252,8 @@ export default function App() {
     const newId = `mem-${Date.now()}`;
     const tempPassword = generateTemporaryPassword(8);
     const cleanEmail = payload.email.trim().toLowerCase();
+    const isLeaderRole =
+      assignedRole === 'admin' || assignedRole === 'manager' || assignedRole === 'supervisor';
 
     const newMember: DirectoryMember = {
       memberId: newId,
@@ -1134,6 +1265,10 @@ export default function App() {
       departmentId: payload.departmentId,
       departmentName: payload.departmentName,
       role: assignedRole,
+      envelopeVisibility: assignedVisibility,
+      canCreateEnvelopes: true,
+      canManageTemplates: isLeaderRole,
+      canManageWorkflows: isLeaderRole,
       canManageMembers: assignedCanManage,
       accountStatus: 'active',
       mustChangePassword: true,
@@ -1297,6 +1432,14 @@ export default function App() {
     );
   }
 
+  const effectivePerms = getEffectiveUserPermissions(currentUser);
+  const demoIdSet = new Set<string>(SEEDED_DEMO_ENVELOPE_IDS);
+  const demoEnvelopesCount = envelopes.filter((e) => demoIdSet.has(e.id)).length;
+  const demoMemberIdSet = new Set<string>(SEEDED_DEMO_MEMBER_IDS);
+  const demoMembersCount = directory.filter(
+    (m) => demoMemberIdSet.has(m.memberId) && m.uid !== currentUser.uid && m.memberId !== currentUser.uid
+  ).length;
+
   return (
     <div className="min-h-screen flex bg-[#F6F8FA] text-slate-900">
       <Sidebar
@@ -1306,9 +1449,8 @@ export default function App() {
         currentUser={currentUser}
         authMode={authMode}
         onLogout={handleLogout}
-        onSwitchDemoRole={authMode === 'demo' ? handleSwitchDemoRole : undefined}
         counts={{
-          inProgress: envelopes.filter((e) => e.status === 'in_progress').length,
+          inProgress: visibleEnvelopes.filter((e) => e.status === 'in_progress').length,
           templates: templates.length,
           whatsappLogs: whatsappLogs.length,
           workflows: workflows.length,
@@ -1330,13 +1472,17 @@ export default function App() {
             <Menu className="h-5 w-5" />
           </button>
           <span className="text-base font-bold text-slate-900">وثّق</span>
-          <button
-            type="button"
-            onClick={() => setShowNewModal(true)}
-            className="rounded-lg bg-[#0F766E] px-3 py-1.5 text-xs font-semibold text-white"
-          >
-            جديد
-          </button>
+          {effectivePerms.canCreateEnvelopes ? (
+            <button
+              type="button"
+              onClick={() => setShowNewModal(true)}
+              className="rounded-lg bg-[#0F766E] px-3 py-1.5 text-xs font-semibold text-white"
+            >
+              جديد
+            </button>
+          ) : (
+            <div className="w-10" aria-hidden="true" />
+          )}
         </header>
 
         <main className="flex-1">
@@ -1354,8 +1500,9 @@ export default function App() {
 
           {activeTab === 'dashboard' && (
             <DashboardView
-              envelopes={envelopes}
+              envelopes={visibleEnvelopes}
               currentUser={currentUser}
+              canCreateEnvelopes={effectivePerms.canCreateEnvelopes}
               pendingSignatureCount={
                 signatureRequests.filter((r) => r.status === 'pending').length
               }
@@ -1368,6 +1515,9 @@ export default function App() {
               onOpenAudit={(env) => setAuditEnvelope(env)}
               onOpenWhatsApp={(env, signerId) => setWaModalTarget({ envelope: env, signerId })}
               onDeleteDraft={handleDeleteDraft}
+              onBulkDeleteEnvelopes={
+                currentUser.role === 'admin' ? handleBulkDeleteEnvelopes : undefined
+              }
               onOpenVerify={openVerifyScreen}
             />
           )}
@@ -1378,11 +1528,7 @@ export default function App() {
               departments={departments}
               directory={directory}
               currentUserId={currentUser.uid}
-              isAdmin={
-                currentUser.role === 'admin' ||
-                currentUser.role === 'manager' ||
-                currentUser.role === 'supervisor'
-              }
+              isAdmin={effectivePerms.canManageWorkflows}
               onSaveWorkflow={handleSaveWorkflow}
               onDeleteWorkflow={handleDeleteWorkflow}
             />
@@ -1391,6 +1537,9 @@ export default function App() {
           {activeTab === 'templates' && (
             <TemplatesView
               templates={templates}
+              isFullAdmin={currentUser.role === 'admin'}
+              canManageTemplates={effectivePerms.canManageTemplates}
+              canCreateEnvelopes={effectivePerms.canCreateEnvelopes}
               onUseTemplate={handleUseTemplate}
               onAddTemplate={async (tpl) => {
                 setTemplates((prev) => [tpl, ...prev]);
@@ -1406,26 +1555,33 @@ export default function App() {
                   await saveTemplateCloud(updatedTpl, currentUser.uid);
                 }
               }}
-              onDeleteTemplate={(id) => setTemplates((prev) => prev.filter((t) => t.id !== id))}
+              onDeleteTemplate={handleDeleteTemplate}
             />
           )}
 
           {activeTab === 'whatsapp' && (
             <WhatsAppView
-              envelopes={envelopes}
+              envelopes={visibleEnvelopes}
               logs={whatsappLogs}
               serverStatus={serverWhatsAppStatus}
+              isFullAdmin={currentUser.role === 'admin'}
               onOpenDispatch={(env, signerId) => setWaModalTarget({ envelope: env, signerId })}
+              onDeleteLog={currentUser.role === 'admin' ? handleDeleteWhatsAppLog : undefined}
+              onClearLogs={currentUser.role === 'admin' ? handleClearWhatsAppLogs : undefined}
             />
           )}
 
           {activeTab === 'profile' && (
             <ProfileSignatureView
               currentUser={currentUser}
+              authMode={authMode}
+              hasPasswordProvider={hasPasswordProvider}
               directory={directory}
               myRequests={signatureRequests.filter((r) => r.userId === currentUser.uid)}
               onSubmitSignatureRequest={handleSubmitSignatureRequest}
               onUpdateDelegation={handleUpdateDelegation}
+              onUpdatePhone={handleUpdateOwnPhone}
+              onChangePassword={handleVoluntaryChangePassword}
             />
           )}
 
@@ -1440,6 +1596,15 @@ export default function App() {
               adminInviteMeta={adminInviteMeta}
               stamps={stamps}
               signatureRequests={signatureRequests}
+              demoEnvelopesCount={demoEnvelopesCount}
+              totalEnvelopesCount={envelopes.length}
+              demoMembersCount={demoMembersCount}
+              whatsappLogsCount={whatsappLogs.length}
+              onPurgeDemoTransactions={handlePurgeDemoTransactions}
+              onPurgeAllEnvelopes={handlePurgeAllEnvelopes}
+              onPurgeDemoMembers={handlePurgeDemoMembers}
+              onClearWhatsAppLogs={handleClearWhatsAppLogs}
+              onDeleteMember={handleDeleteMember}
               onReviewSignatureRequest={handleReviewSignatureRequest}
               onSaveDepartment={handleSaveDepartment}
               onDeleteDepartment={handleDeleteDepartment}

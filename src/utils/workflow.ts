@@ -1,6 +1,7 @@
 import type {
   DirectoryMember,
   Envelope,
+  EnvelopeVisibilityScope,
   InviteVerificationMode,
   MemberInvitation,
   OfficialStamp,
@@ -440,15 +441,17 @@ export function canUserUseStamp(
 }
 
 /**
- * Evaluates whether a user can delete an envelope (strictly drafts, creator or admin).
+ * Evaluates whether a user can delete an envelope.
+ * System Admins can delete any envelope (including test/demo transactions);
+ * non-admin users can only delete their own drafts.
  */
 export function canDeleteEnvelope(
   envelope: Pick<Envelope, 'status' | 'createdByUid'>,
   user: Pick<UserProfile, 'uid' | 'role'> | null | undefined
 ): boolean {
   if (!user) return false;
-  if (envelope.status !== 'draft') return false;
   if (user.role === 'admin') return true;
+  if (envelope.status !== 'draft') return false;
   return !envelope.createdByUid || envelope.createdByUid === user.uid;
 }
 
@@ -1248,4 +1251,299 @@ export function buildMemberCredentialsWhatsApp(params: {
 
   return { message, waWebUrl, digits };
 }
+
+/**
+ * Default transaction visibility scope per role when no explicit per-member override is stored.
+ */
+export function getDefaultEnvelopeVisibility(role: UserRole): EnvelopeVisibilityScope {
+  switch (role) {
+    case 'admin':
+      return 'all';
+    case 'manager':
+    case 'supervisor':
+      return 'department';
+    case 'employee':
+    default:
+      return 'own';
+  }
+}
+
+export function getEnvelopeVisibilityLabel(scope: EnvelopeVisibilityScope): string {
+  switch (scope) {
+    case 'all':
+      return 'جميع معاملات المنشأة';
+    case 'department':
+      return 'معاملات إدارته فقط';
+    case 'own':
+    default:
+      return 'معاملاته فقط (مُنشئ أو موقّع)';
+  }
+}
+
+/**
+ * Resolves effective granular permissions for any UserProfile or DirectoryMember,
+ * combining role defaults with Admin-assigned per-member overrides.
+ */
+export function getEffectiveUserPermissions(
+  user:
+    | Pick<
+        UserProfile,
+        | 'role'
+        | 'accountStatus'
+        | 'envelopeVisibility'
+        | 'canCreateEnvelopes'
+        | 'canManageTemplates'
+        | 'canManageWorkflows'
+        | 'canManageMembers'
+      >
+    | null
+    | undefined
+): {
+  envelopeVisibility: EnvelopeVisibilityScope;
+  canCreateEnvelopes: boolean;
+  canManageTemplates: boolean;
+  canManageWorkflows: boolean;
+  canManageMembers: boolean;
+  canDeleteAnyEnvelope: boolean;
+  canManagePermissions: boolean;
+} {
+  if (!user || user.accountStatus === 'suspended') {
+    return {
+      envelopeVisibility: 'own',
+      canCreateEnvelopes: false,
+      canManageTemplates: false,
+      canManageWorkflows: false,
+      canManageMembers: false,
+      canDeleteAnyEnvelope: false,
+      canManagePermissions: false,
+    };
+  }
+
+  const isAdmin = user.role === 'admin';
+  const isLeader = isAdmin || user.role === 'manager' || user.role === 'supervisor';
+
+  return {
+    envelopeVisibility: isAdmin
+      ? 'all'
+      : user.envelopeVisibility || getDefaultEnvelopeVisibility(user.role),
+    canCreateEnvelopes: isAdmin ? true : user.canCreateEnvelopes !== false,
+    canManageTemplates: isAdmin
+      ? true
+      : typeof user.canManageTemplates === 'boolean'
+      ? user.canManageTemplates
+      : isLeader,
+    canManageWorkflows: isAdmin
+      ? true
+      : typeof user.canManageWorkflows === 'boolean'
+      ? user.canManageWorkflows
+      : isLeader,
+    canManageMembers: isAdmin ? true : Boolean(user.canManageMembers),
+    canDeleteAnyEnvelope: isAdmin,
+    canManagePermissions: isAdmin,
+  };
+}
+
+/**
+ * Normalizes Arabic & Latin display names for resilient fallback matching
+ * (trims spaces, unifies Alef/Yeh/Teh Marbuta forms).
+ */
+export function normalizePersonName(name?: string | null): string {
+  if (!name) return '';
+  return name
+    .trim()
+    .toLowerCase()
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ى/g, 'ي')
+    .replace(/ة/g, 'ه')
+    .replace(/[\u064B-\u065F\u0670]/g, '')
+    .replace(/\s+/g, ' ');
+}
+
+function findDirectoryMemberForSigner(
+  signer: Pick<Signer, 'memberId' | 'name'>,
+  directory: DirectoryMember[]
+): DirectoryMember | undefined {
+  if (signer.memberId) {
+    const byId = directory.find(
+      (m) => m.memberId === signer.memberId || m.uid === signer.memberId
+    );
+    if (byId) return byId;
+  }
+  const normName = normalizePersonName(signer.name);
+  if (normName.length >= 2) {
+    return directory.find((m) => normalizePersonName(m.name) === normName);
+  }
+  return undefined;
+}
+
+/**
+ * Computes deduplicated `participantUids` and `departmentIds` arrays stored on every Firestore
+ * Envelope so Firestore security rules can enforce strict `own` / `department` / `all` visibility
+ * without composite indexes.
+ */
+export function computeEnvelopeAccessIndex(
+  envelope: Pick<Envelope, 'createdByUid' | 'signers'>,
+  directory: DirectoryMember[],
+  creatorDepartmentId?: string
+): { participantUids: string[]; departmentIds: string[] } {
+  const uidSet = new Set<string>();
+  const deptSet = new Set<string>();
+
+  if (envelope.createdByUid) {
+    uidSet.add(envelope.createdByUid);
+    const creatorDir = directory.find(
+      (m) => m.uid === envelope.createdByUid || m.memberId === envelope.createdByUid
+    );
+    if (creatorDir?.departmentId) deptSet.add(creatorDir.departmentId);
+  }
+  if (creatorDepartmentId) {
+    deptSet.add(creatorDepartmentId);
+  }
+
+  for (const signer of envelope.signers || []) {
+    if (signer.memberId) {
+      uidSet.add(signer.memberId);
+    }
+    const dir = findDirectoryMemberForSigner(signer, directory);
+    if (dir) {
+      if (dir.memberId) uidSet.add(dir.memberId);
+      if (dir.uid) uidSet.add(dir.uid);
+      if (dir.departmentId) deptSet.add(dir.departmentId);
+      if (dir.delegationActive && dir.delegateMemberId) {
+        uidSet.add(dir.delegateMemberId);
+        const delDir = directory.find(
+          (m) => m.memberId === dir.delegateMemberId || m.uid === dir.delegateMemberId
+        );
+        if (delDir?.uid) uidSet.add(delDir.uid);
+      }
+    }
+    if (signer.signedByDelegateMemberId) {
+      uidSet.add(signer.signedByDelegateMemberId);
+    }
+    if (signer.department) {
+      const matchedDeptMember = directory.find((m) => m.departmentName === signer.department);
+      if (matchedDeptMember?.departmentId) deptSet.add(matchedDeptMember.departmentId);
+    }
+  }
+
+  return {
+    participantUids: Array.from(uidSet).slice(0, 25),
+    departmentIds: Array.from(deptSet).slice(0, 12),
+  };
+}
+
+/**
+ * Checks whether an existing persisted envelope is missing any expected signer/creator UIDs
+ * or department IDs in its Firestore access index (e.g., created on an older build or before
+ * a member's UID was linked) and returns the merged arrays to backfill.
+ */
+export function computeMissingEnvelopeAccessIndex(
+  envelope: Pick<Envelope, 'createdByUid' | 'signers' | 'participantUids' | 'departmentIds'>,
+  directory: DirectoryMember[],
+  creatorDepartmentId?: string
+): { needsSync: boolean; participantUids: string[]; departmentIds: string[] } {
+  const computed = computeEnvelopeAccessIndex(envelope, directory, creatorDepartmentId);
+  const existingUids = new Set(envelope.participantUids || []);
+  const existingDepts = new Set(envelope.departmentIds || []);
+
+  const missingUid = computed.participantUids.some((uid) => !existingUids.has(uid));
+  const missingDept = computed.departmentIds.some((dept) => !existingDepts.has(dept));
+
+  const mergedUids = Array.from(
+    new Set([...(envelope.participantUids || []), ...computed.participantUids])
+  ).slice(0, 25);
+  const mergedDepts = Array.from(
+    new Set([...(envelope.departmentIds || []), ...computed.departmentIds])
+  ).slice(0, 12);
+
+  return {
+    needsSync: missingUid || missingDept,
+    participantUids: mergedUids,
+    departmentIds: mergedDepts,
+  };
+}
+
+/**
+ * Evaluates whether a given user is permitted to view an envelope based on their
+ * effective `envelopeVisibility` scope (`own`, `department`, or `all`).
+ */
+export function canUserViewEnvelope(
+  envelope: Pick<Envelope, 'createdByUid' | 'signers' | 'participantUids' | 'departmentIds'>,
+  user: Pick<
+    UserProfile,
+    'uid' | 'role' | 'departmentId' | 'departmentName' | 'accountStatus' | 'envelopeVisibility'
+  > & { name?: string } | null | undefined,
+  directory: DirectoryMember[] = []
+): boolean {
+  if (!user || user.accountStatus === 'suspended') return false;
+  const perms = getEffectiveUserPermissions(user);
+  if (perms.envelopeVisibility === 'all') return true;
+
+  // Direct creator check
+  if (envelope.createdByUid && envelope.createdByUid === user.uid) return true;
+
+  // Direct participantUids index check
+  if (envelope.participantUids?.includes(user.uid)) return true;
+
+  // Signer / delegate match
+  const userDirEntry = directory.find((m) => m.uid === user.uid || m.memberId === user.uid);
+  const myIds = new Set<string>([user.uid]);
+  if (userDirEntry?.memberId) myIds.add(userDirEntry.memberId);
+  const myNormName = normalizePersonName(user.name || userDirEntry?.name);
+
+  const isSignerOrDelegate = (envelope.signers || []).some((s) => {
+    if (s.memberId && myIds.has(s.memberId)) return true;
+    if (s.signedByDelegateMemberId && myIds.has(s.signedByDelegateMemberId)) return true;
+    const signerDir = findDirectoryMemberForSigner(s, directory);
+    if (signerDir) {
+      if (signerDir.uid && myIds.has(signerDir.uid)) return true;
+      if (signerDir.memberId && myIds.has(signerDir.memberId)) return true;
+      if (
+        signerDir.delegationActive &&
+        signerDir.delegateMemberId &&
+        myIds.has(signerDir.delegateMemberId)
+      ) {
+        return true;
+      }
+    }
+    if (!s.memberId && myNormName.length >= 2 && normalizePersonName(s.name) === myNormName) {
+      return true;
+    }
+    return false;
+  });
+  if (isSignerOrDelegate) return true;
+
+  // Department visibility check
+  if (perms.envelopeVisibility === 'department') {
+    if (user.departmentId && envelope.departmentIds?.includes(user.departmentId)) return true;
+    if (
+      user.departmentName &&
+      (envelope.signers || []).some((s) => s.department === user.departmentName)
+    ) {
+      return true;
+    }
+    if (envelope.createdByUid) {
+      const creatorDir = directory.find(
+        (m) => m.uid === envelope.createdByUid || m.memberId === envelope.createdByUid
+      );
+      if (creatorDir && creatorDir.departmentId === user.departmentId) return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Only a full System Admin can permanently delete a directory member, and never their own account.
+ */
+export function canDeleteMember(
+  member: Pick<DirectoryMember, 'memberId' | 'uid'>,
+  user: Pick<UserProfile, 'uid' | 'role' | 'accountStatus'> | null | undefined
+): boolean {
+  if (!user || user.accountStatus === 'suspended' || user.role !== 'admin') return false;
+  if (member.memberId === user.uid) return false;
+  if (member.uid && member.uid === user.uid) return false;
+  return true;
+}
+
 
