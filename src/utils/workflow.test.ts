@@ -14,7 +14,9 @@ import {
   canDeleteEnvelope,
   canDeleteMember,
   canSignerSignNow,
+  canUserEditEnvelopeLayout,
   canUserManageMembers,
+  canUserPreviewAsAnySigner,
   canUserSignWithFixedSignature,
   canUserUseStamp,
   canUserViewEnvelope,
@@ -54,6 +56,7 @@ import {
   resizeFieldFromHandle,
   resolveEffectiveSigner,
   resolveTabularSignerName,
+  resolveUserAssignedSigners,
   sanitizeFirestorePayload,
   syncSignerTurnStatuses,
   validateNewPassword,
@@ -1294,6 +1297,178 @@ test('workflow step editing: reordering, normalization, custom placement, and ca
   assert.equal(omarSig.y, 74);
   assert.equal(omarSig.captionSettings?.showTime, false);
 });
+
+test('role-preview switcher is restricted strictly to System Admin, and Prepare mode respects Admin/draft creator rules', () => {
+  const admin = { uid: 'uid-admin', role: 'admin' as const, accountStatus: 'active' as const };
+  const suspendedAdmin = {
+    uid: 'uid-admin-s',
+    role: 'admin' as const,
+    accountStatus: 'suspended' as const,
+  };
+  const employeeOmar = {
+    uid: 'uid-omar',
+    role: 'employee' as const,
+    accountStatus: 'active' as const,
+  };
+  const supervisor = {
+    uid: 'uid-sup',
+    role: 'supervisor' as const,
+    accountStatus: 'active' as const,
+  };
+  const manager = { uid: 'uid-mgr', role: 'manager' as const, accountStatus: 'active' as const };
+
+  // Role-preview («المعاينة بدور:») — Admin only
+  assert.equal(canUserPreviewAsAnySigner(admin), true);
+  assert.equal(canUserPreviewAsAnySigner(suspendedAdmin), false);
+  assert.equal(canUserPreviewAsAnySigner(employeeOmar), false);
+  assert.equal(canUserPreviewAsAnySigner(supervisor), false);
+  assert.equal(canUserPreviewAsAnySigner(manager), false);
+  assert.equal(canUserPreviewAsAnySigner(null), false);
+
+  // Prepare / layout editing («إعداد المواضع والتسلسل»)
+  assert.equal(
+    canUserEditEnvelopeLayout({ status: 'in_progress', createdByUid: 'uid-omar' }, admin),
+    true
+  );
+  assert.equal(
+    canUserEditEnvelopeLayout({ status: 'completed', createdByUid: 'uid-omar' }, admin),
+    true
+  );
+  assert.equal(
+    canUserEditEnvelopeLayout({ status: 'draft', createdByUid: 'uid-omar' }, employeeOmar),
+    true
+  );
+  assert.equal(
+    canUserEditEnvelopeLayout({ status: 'returned', createdByUid: 'uid-omar' }, employeeOmar),
+    true
+  );
+  assert.equal(
+    canUserEditEnvelopeLayout({ status: 'in_progress', createdByUid: 'uid-omar' }, employeeOmar),
+    false
+  );
+  assert.equal(
+    canUserEditEnvelopeLayout({ status: 'completed', createdByUid: 'uid-omar' }, employeeOmar),
+    false
+  );
+  assert.equal(
+    canUserEditEnvelopeLayout({ status: 'draft', createdByUid: 'uid-admin' }, employeeOmar),
+    false
+  );
+  assert.equal(
+    canUserEditEnvelopeLayout({ status: 'in_progress', createdByUid: 'uid-admin' }, manager),
+    false
+  );
+});
+
+test('resolveUserAssignedSigners locks non-admins (e.g., Omar) strictly to their own or delegated roles', () => {
+  const dir: DirectoryMember[] = [
+    {
+      memberId: 'mem-omar',
+      uid: 'uid-omar',
+      orgId: 'afaq-corp',
+      name: 'عمر',
+      roleTitle: 'موظف',
+      departmentId: 'dept-ops',
+      departmentName: 'العمليات',
+      role: 'employee',
+      signatureStatus: 'approved',
+      updatedAt: '2026-12-06T00:00:00.000Z',
+    },
+    {
+      memberId: 'mem-abdulrahman',
+      uid: 'uid-abdulrahman',
+      orgId: 'afaq-corp',
+      name: 'عبدالرحمن',
+      roleTitle: 'مشرف',
+      departmentId: 'dept-hr',
+      departmentName: 'الموارد البشرية',
+      role: 'supervisor',
+      signatureStatus: 'approved',
+      delegationActive: true,
+      delegateMemberId: 'mem-omar',
+      delegationStart: '2026-12-01',
+      delegationEnd: '2026-12-10',
+      updatedAt: '2026-12-06T00:00:00.000Z',
+    },
+    {
+      memberId: 'mem-ali',
+      uid: 'uid-ali',
+      orgId: 'afaq-corp',
+      name: 'علي',
+      roleTitle: 'مدير',
+      departmentId: 'dept-fin',
+      departmentName: 'المالية',
+      role: 'employee',
+      signatureStatus: 'approved',
+      updatedAt: '2026-12-06T00:00:00.000Z',
+    },
+  ];
+
+  const env = {
+    signers: [
+      makeSigner({ id: 's-1', memberId: 'mem-omar', name: 'عمر', order: 1, status: 'signed' }),
+      makeSigner({
+        id: 's-2',
+        memberId: 'mem-abdulrahman',
+        name: 'عبدالرحمن',
+        order: 2,
+        status: 'active',
+      }),
+      makeSigner({ id: 's-3', memberId: undefined, name: 'علي', order: 3, status: 'waiting' }),
+    ],
+  };
+
+  // Within delegation window (2026-12-08): Omar gets his own role AND Abdulrahman's active delegated role (never Ali)
+  const omarWithDelegation = resolveUserAssignedSigners(
+    env,
+    { uid: 'uid-omar', name: 'عمر', accountStatus: 'active' },
+    dir,
+    '2026-12-08T10:00:00.000Z'
+  );
+  assert.deepEqual(
+    omarWithDelegation.allowedSigners.map((s) => s.id),
+    ['s-1', 's-2']
+  );
+  // Active delegated turn is preferred as primarySigner over already-signed own role
+  assert.equal(omarWithDelegation.primarySigner?.id, 's-2');
+
+  // After delegation expires (2026-12-15): Omar is locked strictly to his own role ONLY
+  const omarNoDelegation = resolveUserAssignedSigners(
+    env,
+    { uid: 'uid-omar', name: 'عمر', accountStatus: 'active' },
+    dir,
+    '2026-12-15T10:00:00.000Z'
+  );
+  assert.deepEqual(
+    omarNoDelegation.allowedSigners.map((s) => s.id),
+    ['s-1']
+  );
+  assert.equal(omarNoDelegation.primarySigner?.id, 's-1');
+
+  // Name fallback when memberId is missing: Ali is locked strictly to s-3
+  const aliAssigned = resolveUserAssignedSigners(
+    env,
+    { uid: 'uid-ali', name: 'علي', accountStatus: 'active' },
+    dir,
+    '2026-12-08T10:00:00.000Z'
+  );
+  assert.deepEqual(
+    aliAssigned.allowedSigners.map((s) => s.id),
+    ['s-3']
+  );
+  assert.equal(aliAssigned.primarySigner?.id, 's-3');
+
+  // Unrelated department manager monitoring the envelope gets NO acting signer (read-only follow-up)
+  const viewerAssigned = resolveUserAssignedSigners(
+    env,
+    { uid: 'uid-viewer', name: 'خالد', accountStatus: 'active' },
+    dir,
+    '2026-12-08T10:00:00.000Z'
+  );
+  assert.equal(viewerAssigned.allowedSigners.length, 0);
+  assert.equal(viewerAssigned.primarySigner, null);
+});
+
 
 
 

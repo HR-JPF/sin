@@ -16,6 +16,7 @@ import {
 import type { Envelope, EnvelopeStatus, UserProfile } from '../types';
 import {
   canDeleteEnvelope,
+  canUserEditEnvelopeLayout,
   computeEnvelopeProgress,
   computeSlaStatus,
   formatArabicDateTime,
@@ -376,6 +377,7 @@ export function DashboardView({
                 const myTurnHint = getMyTurnHint(env, currentUser, activeSigner);
                 const sla = computeSlaStatus(env);
                 const deletable = canDeleteEnvelope(env, currentUser);
+                const canEditLayout = canUserEditEnvelopeLayout(env, currentUser);
 
                 return (
                   <div
@@ -387,7 +389,14 @@ export function DashboardView({
                       <button
                         type="button"
                         onClick={() =>
-                          onOpenStudio(env.id, env.status === 'in_progress' ? 'sign' : 'prepare')
+                          onOpenStudio(
+                            env.id,
+                            canEditLayout &&
+                              env.status !== 'in_progress' &&
+                              env.status !== 'completed'
+                              ? 'prepare'
+                              : 'sign'
+                          )
                         }
                         className="text-right min-w-0 flex-1 cursor-pointer"
                       >
@@ -484,14 +493,16 @@ export function DashboardView({
                         <PenTool className="h-3.5 w-3.5" />
                         <span>{env.status === 'completed' ? 'عرض المستند' : 'فتح وتوقيع'}</span>
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => onOpenStudio(env.id, 'prepare')}
-                        className="inline-flex items-center justify-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
-                      >
-                        <Settings2 className="h-3.5 w-3.5" />
-                        <span>إعداد</span>
-                      </button>
+                      {canEditLayout && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenStudio(env.id, 'prepare')}
+                          className="inline-flex items-center justify-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                        >
+                          <Settings2 className="h-3.5 w-3.5" />
+                          <span>إعداد</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => onOpenVerify(env.verificationCode)}
@@ -573,6 +584,7 @@ export function DashboardView({
                   const myTurnHint = getMyTurnHint(env, currentUser, activeSigner);
                   const sla = computeSlaStatus(env);
                   const deletable = canDeleteEnvelope(env, currentUser);
+                  const canEditLayout = canUserEditEnvelopeLayout(env, currentUser);
                   const isSelected = selectedIds.includes(env.id);
 
                   return (
@@ -603,7 +615,14 @@ export function DashboardView({
                         <button
                           type="button"
                           onClick={() =>
-                            onOpenStudio(env.id, env.status === 'in_progress' ? 'sign' : 'prepare')
+                            onOpenStudio(
+                              env.id,
+                              canEditLayout &&
+                                env.status !== 'in_progress' &&
+                                env.status !== 'completed'
+                                ? 'prepare'
+                                : 'sign'
+                            )
                           }
                           className="text-right group cursor-pointer block w-full"
                         >
@@ -713,19 +732,21 @@ export function DashboardView({
 
                       <td className="py-3.5 px-3 text-left whitespace-nowrap">
                         <div className="inline-flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => onOpenStudio(env.id, 'prepare')}
-                            title="إعداد المواضع والأحجام والتسلسل"
-                            className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 hover:border-slate-300 cursor-pointer"
-                          >
-                            <Settings2 className="h-3.5 w-3.5" />
-                            <span>إعداد</span>
-                          </button>
+                          {canEditLayout && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenStudio(env.id, 'prepare')}
+                              title="إعداد المواضع والأحجام والتسلسل"
+                              className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 hover:border-slate-300 cursor-pointer"
+                            >
+                              <Settings2 className="h-3.5 w-3.5" />
+                              <span>إعداد</span>
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => onOpenStudio(env.id, 'sign')}
-                            title="فتح غرفة التوقيع والمعاينة"
+                            title={isAdmin ? 'فتح غرفة التوقيع والمعاينة' : 'فتح غرفة التوقيع'}
                             className="inline-flex items-center gap-1 rounded-md bg-[#0F766E] px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-[#0D5C56] cursor-pointer"
                           >
                             <PenTool className="h-3.5 w-3.5" />

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   AlignCenterHorizontal,
@@ -64,6 +64,8 @@ import {
   buildWorkflowSignersAndFields,
   canDeleteEnvelope,
   canSignerSignNow,
+  canUserEditEnvelopeLayout,
+  canUserPreviewAsAnySigner,
   canUserSignWithFixedSignature,
   canUserUseStamp,
   clampFieldGeometry,
@@ -79,6 +81,7 @@ import {
   reorderSignersById,
   resolveEffectiveSigner,
   resolveSignatureCaptionSettings,
+  resolveUserAssignedSigners,
   syncSignerTurnStatuses,
 } from '../utils/workflow';
 import {
@@ -136,7 +139,17 @@ export function StudioView({
   onExportPdf,
   exportingPdf,
 }: StudioViewProps) {
-  const [mode, setMode] = useState<'prepare' | 'sign'>(initialMode);
+  const canPreviewRoles = canUserPreviewAsAnySigner(currentUser);
+  const canEditLayout = canUserEditEnvelopeLayout(envelope, currentUser);
+
+  const [mode, setMode] = useState<'prepare' | 'sign'>(() =>
+    canEditLayout ? initialMode : 'sign'
+  );
+  useEffect(() => {
+    if (!canEditLayout && mode === 'prepare') {
+      setMode('sign');
+    }
+  }, [canEditLayout, mode]);
   const [mobilePane, setMobilePane] = useState<'canvas' | 'signers' | 'inspector'>('canvas');
   const [currentPageNum, setCurrentPageNum] = useState(1);
   const [zoom, setZoom] = useState(() => {
@@ -173,8 +186,18 @@ export function StudioView({
 
   // Signing room state
   const activeTurnSigner = useMemo(() => getActiveSigner(envelope), [envelope]);
-  const [actingSignerId, setActingSignerId] = useState<string>(
-    activeTurnSigner?.id || envelope.signers[0]?.id || ''
+  const userAssigned = useMemo(
+    () => resolveUserAssignedSigners(envelope, currentUser, directory),
+    [envelope, currentUser, directory]
+  );
+  const allowedSignerIdSet = useMemo(
+    () => new Set(userAssigned.allowedSigners.map((s) => s.id)),
+    [userAssigned.allowedSigners]
+  );
+  const [actingSignerId, setActingSignerId] = useState<string>(() =>
+    canPreviewRoles
+      ? activeTurnSigner?.id || envelope.signers[0]?.id || ''
+      : userAssigned.primarySigner?.id || ''
   );
   const [padTargetField, setPadTargetField] = useState<SignatureField | null>(null);
   const [stampTargetField, setStampTargetField] = useState<SignatureField | null>(null);
@@ -221,13 +244,21 @@ export function StudioView({
     [activeTemplateVariablesDef]
   );
 
-  const actingSigner = useMemo(
-    () =>
-      envelope.signers.find((s) => s.id === actingSignerId) ||
-      activeTurnSigner ||
-      envelope.signers[0],
-    [envelope.signers, actingSignerId, activeTurnSigner]
-  );
+  const actingSigner = useMemo(() => {
+    if (canPreviewRoles) {
+      return (
+        envelope.signers.find((s) => s.id === actingSignerId) ||
+        activeTurnSigner ||
+        envelope.signers[0] ||
+        null
+      );
+    }
+    return (
+      userAssigned.allowedSigners.find((s) => s.id === actingSignerId) ||
+      userAssigned.primarySigner ||
+      null
+    );
+  }, [canPreviewRoles, envelope.signers, actingSignerId, activeTurnSigner, userAssigned]);
 
   const activeSignerFormFields = useMemo(() => {
     if (!actingSigner || actingSigner.role !== 'signer') return [];
@@ -235,9 +266,20 @@ export function StudioView({
   }, [activeTemplateVariablesDef, actingSigner]);
 
   const signPermission = useMemo(() => {
-    if (!actingSigner) return { allowed: false, reason: 'لا يوجد طرف محدد.' };
+    if (!actingSigner) {
+      return {
+        allowed: false,
+        reason: 'أنت تشاهد هذه المعاملة للمتابعة فقط ولست طرفاً موقّعاً عليها.',
+      };
+    }
+    if (!canPreviewRoles && !allowedSignerIdSet.has(actingSigner.id)) {
+      return {
+        allowed: false,
+        reason: 'لا تملك صلاحية التوقيع بدور هذا الطرف.',
+      };
+    }
     return canSignerSignNow(envelope, actingSigner.id);
-  }, [envelope, actingSigner]);
+  }, [envelope, actingSigner, canPreviewRoles, allowedSignerIdSet]);
 
   const effectiveDelegation = useMemo(() => {
     if (!actingSigner) return { isDelegated: false };
@@ -517,7 +559,7 @@ export function StudioView({
   };
 
   const handleAcknowledgeNote = (noteId: string) => {
-    const actor = actingSigner || envelope.signers[0];
+    const actor = actingSigner || (canPreviewRoles ? envelope.signers[0] : null);
     if (!actor) return;
     const now = new Date().toISOString();
     const updatedNotes = envelope.notes.map((n) => {
@@ -595,7 +637,9 @@ export function StudioView({
     };
     onUpdateEnvelope(updated);
     if (firstSigner) {
-      setActingSignerId(firstSigner.id);
+      if (canPreviewRoles || allowedSignerIdSet.has(firstSigner.id)) {
+        setActingSignerId(firstSigner.id);
+      }
       onOpenWhatsApp(updated, firstSigner.id);
     }
     setMode('sign');
@@ -768,7 +812,7 @@ export function StudioView({
     };
 
     onUpdateEnvelope(updatedEnv);
-    if (nextUp) {
+    if (nextUp && (canPreviewRoles || allowedSignerIdSet.has(nextUp.id))) {
       setActingSignerId(nextUp.id);
     }
   };
@@ -778,7 +822,7 @@ export function StudioView({
    */
   const handleConfirmReturnOrReject = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!actingSigner || !returnReasonText.trim()) return;
+    if (!actingSigner || !signPermission.allowed || !returnReasonText.trim()) return;
     const now = new Date().toISOString();
     const isReject = returnAction === 'rejected';
     const syncedSigners = syncSignerTurnStatuses(
@@ -923,38 +967,47 @@ export function StudioView({
           )}
         </div>
 
-        {/* Center Segmented Switch: Prepare vs Sign (Full width Row 2 on mobile, centered on desktop) */}
-        <div className="w-full lg:w-auto grid grid-cols-2 lg:flex items-center gap-1 p-1 rounded-lg bg-slate-100 shrink-0 lg:order-2">
-          <button
-            type="button"
-            onClick={() => setMode('prepare')}
-            className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2.5 sm:px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-              mode === 'prepare'
-                ? 'bg-white text-slate-900 shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <Sliders className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">إعداد المواضع والتسلسل</span>
-            <span className="sm:hidden">إعداد المواضع</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setMode('sign');
-              setMobilePane('canvas');
-            }}
-            className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2.5 sm:px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-              mode === 'sign'
-                ? 'bg-white text-slate-900 shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <PenTool className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">تنفيذ التوقيع والمعاينة</span>
-            <span className="sm:hidden">تنفيذ التوقيع</span>
-          </button>
-        </div>
+        {/* Center Segmented Switch: Prepare vs Sign (Prepare only shown when user can edit layout) */}
+        {canEditLayout ? (
+          <div className="w-full lg:w-auto grid grid-cols-2 lg:flex items-center gap-1 p-1 rounded-lg bg-slate-100 shrink-0 lg:order-2">
+            <button
+              type="button"
+              onClick={() => setMode('prepare')}
+              className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2.5 sm:px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                mode === 'prepare'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Sliders className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">إعداد المواضع والتسلسل</span>
+              <span className="sm:hidden">إعداد المواضع</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMode('sign');
+                setMobilePane('canvas');
+              }}
+              className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2.5 sm:px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                mode === 'sign'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <PenTool className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">
+                {canPreviewRoles ? 'تنفيذ التوقيع والمعاينة' : 'تنفيذ التوقيع'}
+              </span>
+              <span className="sm:hidden">تنفيذ التوقيع</span>
+            </button>
+          </div>
+        ) : (
+          <div className="hidden lg:inline-flex items-center gap-1.5 rounded-lg bg-slate-100 px-3 py-1.5 text-xs font-semibold text-slate-700 shrink-0 lg:order-2">
+            <PenTool className="h-3.5 w-3.5 text-[#0F766E]" />
+            <span>{envelope.status === 'completed' ? 'عرض المستند الموقّع' : 'غرفة التوقيع'}</span>
+          </div>
+        )}
       </header>
 
       {/* Mobile Pane Switcher (Allows switching cleanly between Document, Signers, and Inspector on phones) */}
@@ -1296,13 +1349,19 @@ export function StudioView({
                       <button
                         type="button"
                         onClick={() => {
-                          setSelectedSignerId(signer.id);
-                          if (mode === 'sign') {
+                          if (mode === 'prepare') {
+                            setSelectedSignerId(signer.id);
+                          } else if (canPreviewRoles || allowedSignerIdSet.has(signer.id)) {
+                            setSelectedSignerId(signer.id);
                             setActingSignerId(signer.id);
                             setSigningAlert(null);
                           }
                         }}
-                        className="flex items-start gap-2 text-right min-w-0 flex-1 cursor-pointer"
+                        className={`flex items-start gap-2 text-right min-w-0 flex-1 ${
+                          mode === 'prepare' || canPreviewRoles || allowedSignerIdSet.has(signer.id)
+                            ? 'cursor-pointer'
+                            : 'cursor-default'
+                        }`}
                       >
                         <span
                           style={{ backgroundColor: signer.color }}
@@ -1402,9 +1461,16 @@ export function StudioView({
                       <button
                         type="button"
                         onClick={() => {
-                          if (mode === 'sign') setActingSignerId(cc.id);
+                          if (mode === 'sign' && (canPreviewRoles || allowedSignerIdSet.has(cc.id))) {
+                            setActingSignerId(cc.id);
+                            setSigningAlert(null);
+                          }
                         }}
-                        className="flex items-center gap-2 text-right min-w-0 cursor-pointer"
+                        className={`flex items-center gap-2 text-right min-w-0 ${
+                          mode === 'sign' && (canPreviewRoles || allowedSignerIdSet.has(cc.id))
+                            ? 'cursor-pointer'
+                            : 'cursor-default'
+                        }`}
                       >
                         <Eye className="h-3.5 w-3.5 text-slate-500 shrink-0" />
                         <div className="min-w-0">
@@ -1561,7 +1627,7 @@ export function StudioView({
                   className="sr-only"
                 />
               </label>
-            ) : (
+            ) : canPreviewRoles ? (
               <div className="flex items-center gap-2">
                 <label
                   htmlFor="acting-signer-select"
@@ -1585,10 +1651,77 @@ export function StudioView({
                   ))}
                 </select>
               </div>
+            ) : userAssigned.allowedSigners.length > 1 ? (
+              <div className="flex items-center gap-2">
+                <label
+                  htmlFor="acting-signer-select"
+                  className="text-[11px] text-slate-500 hidden sm:inline"
+                >
+                  التوقيع بصفتك:
+                </label>
+                <select
+                  id="acting-signer-select"
+                  value={actingSigner?.id || ''}
+                  onChange={(e) => {
+                    setActingSignerId(e.target.value);
+                    setSigningAlert(null);
+                  }}
+                  className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-900 focus:border-[#0F766E] focus:outline-none"
+                >
+                  {userAssigned.allowedSigners.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.role === 'signer' ? `#${s.order} · ${s.name}` : `للاطلاع · ${s.name}`}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : actingSigner ? (
+              <div
+                data-testid="locked-signer-identity"
+                className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-semibold text-slate-800 whitespace-nowrap"
+              >
+                <span className="text-[11px] font-medium text-slate-500">صفتك:</span>
+                <span>
+                  {actingSigner.role === 'signer'
+                    ? `#${actingSigner.order} · ${actingSigner.name}`
+                    : `للاطلاع · ${actingSigner.name}`}
+                </span>
+              </div>
+            ) : (
+              <div
+                data-testid="readonly-viewer-badge"
+                className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-semibold text-slate-600 whitespace-nowrap"
+              >
+                <Eye className="h-3.5 w-3.5 text-slate-500" />
+                <span>وضع المتابعة فقط</span>
+              </div>
             )}
           </div>
 
           {/* Signing Mode Multi-Field Progress & Explicit Finalization Banner */}
+          {mode === 'sign' && !actingSigner && (
+            <div className="px-4 py-3 bg-white border-b border-slate-200 text-xs shrink-0">
+              {envelope.status === 'completed' ? (
+                <div className="flex items-center gap-2 text-emerald-800 font-semibold">
+                  <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
+                  <span>
+                    اكتملت جميع التوقيعات على هذا المستند. يمكنك تصدير ملف PDF النهائي المختوم برمز
+                    QR.
+                  </span>
+                </div>
+              ) : (
+                <div className="flex items-center gap-2 text-slate-700 font-medium">
+                  <Eye className="h-4 w-4 shrink-0 text-slate-500" />
+                  <span>
+                    {activeTurnSigner
+                      ? `بانتظار توقيع الطرف #${activeTurnSigner.order} (${activeTurnSigner.name}) — عرض للمتابعة فقط.`
+                      : 'أنت تشاهد هذه المعاملة للمتابعة فقط.'}
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
+
           {mode === 'sign' && actingSigner && (
             <div className="px-4 py-3 bg-white border-b border-slate-200 space-y-2 text-xs shrink-0">
               {envelope.status === 'completed' ? (

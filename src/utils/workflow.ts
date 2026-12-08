@@ -1844,4 +1844,114 @@ export function isVerificationRecordStale(
   return false;
 }
 
+/**
+ * Only System Admins (مدير النظام) are allowed to preview/impersonate other signers' roles in Studio.
+ */
+export function canUserPreviewAsAnySigner(
+  user: Pick<UserProfile, 'role' | 'accountStatus'> | null | undefined
+): boolean {
+  if (!user || user.accountStatus === 'suspended') return false;
+  return user.role === 'admin';
+}
+
+/**
+ * Determines whether a user can open/use Prepare mode («إعداد المواضع والتسلسل») on an envelope:
+ * - System Admin: always allowed.
+ * - Envelope creator: allowed only while the envelope is still editable ('draft' or 'returned').
+ * - All other users (signers/viewers/employees): read-only/sign mode only.
+ */
+export function canUserEditEnvelopeLayout(
+  envelope: Pick<Envelope, 'status' | 'createdByUid'>,
+  user: Pick<UserProfile, 'uid' | 'role' | 'accountStatus'> | null | undefined
+): boolean {
+  if (!user || user.accountStatus === 'suspended') return false;
+  if (user.role === 'admin') return true;
+  if (
+    envelope.createdByUid &&
+    envelope.createdByUid === user.uid &&
+    (envelope.status === 'draft' || envelope.status === 'returned')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Resolves the exact signer/CC role(s) on an envelope that `currentUser` is authorized to act as:
+ * 1. Direct identity match via `signer.memberId` / `directory` `uid`/`memberId`.
+ * 2. Name fallback (when `signer.memberId` is missing) via normalized Arabic name.
+ * 3. Active, in-window out-of-office delegation where `currentUser` is the authorized delegate.
+ *
+ * Non-admins must be locked strictly to `allowedSigners` and must never assume another employee's role.
+ */
+export function resolveUserAssignedSigners(
+  envelope: Pick<Envelope, 'signers'>,
+  currentUser: Pick<UserProfile, 'uid' | 'name' | 'accountStatus'> | null | undefined,
+  directory: DirectoryMember[] = [],
+  nowIso: string = new Date().toISOString()
+): {
+  primarySigner: Signer | null;
+  allowedSigners: Signer[];
+} {
+  if (!currentUser || currentUser.accountStatus === 'suspended') {
+    return { primarySigner: null, allowedSigners: [] };
+  }
+
+  const userDirEntry = directory.find(
+    (m) => m.uid === currentUser.uid || m.memberId === currentUser.uid
+  );
+  const myIds = new Set<string>([currentUser.uid]);
+  if (userDirEntry?.memberId) myIds.add(userDirEntry.memberId);
+  if (userDirEntry?.uid) myIds.add(userDirEntry.uid);
+  const myNormName = normalizePersonName(currentUser.name || userDirEntry?.name);
+
+  const allowedSigners = (envelope.signers || []).filter((signer) => {
+    // 1. Direct memberId match
+    if (signer.memberId && myIds.has(signer.memberId)) {
+      return true;
+    }
+
+    // 2. Directory lookup for signer (handles memberId <-> uid mapping)
+    const signerDir = findDirectoryMemberForSigner(signer, directory);
+    if (signerDir) {
+      if (signerDir.uid && myIds.has(signerDir.uid)) return true;
+      if (signerDir.memberId && myIds.has(signerDir.memberId)) return true;
+    }
+
+    // 3. Name fallback when memberId is not linked on the signer record
+    if (
+      !signer.memberId &&
+      myNormName.length >= 2 &&
+      normalizePersonName(signer.name) === myNormName
+    ) {
+      return true;
+    }
+
+    // 4. Active valid delegation where currentUser is the authorized delegate
+    const delegation = resolveEffectiveSigner(signer, directory, nowIso);
+    if (delegation.isDelegated && delegation.effectiveMember) {
+      const eff = delegation.effectiveMember;
+      if ((eff.uid && myIds.has(eff.uid)) || (eff.memberId && myIds.has(eff.memberId))) {
+        return true;
+      }
+    }
+
+    return false;
+  });
+
+  if (allowedSigners.length === 0) {
+    return { primarySigner: null, allowedSigners: [] };
+  }
+
+  // Prefer the user's currently active signer turn, then any pending/signed signer role, then CC
+  const primarySigner =
+    allowedSigners.find((s) => s.role === 'signer' && s.status === 'active') ||
+    allowedSigners.find((s) => s.role === 'signer' && s.status !== 'signed') ||
+    allowedSigners.find((s) => s.role === 'signer') ||
+    allowedSigners[0];
+
+  return { primarySigner, allowedSigners };
+}
+
+
 
