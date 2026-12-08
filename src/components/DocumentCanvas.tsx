@@ -1,7 +1,11 @@
 import React, { useRef, useState } from 'react';
 import { Check, GripHorizontal, PenTool, Stamp, Calendar, Type, Trash2 } from 'lucide-react';
 import type { DocumentPage, ResizeHandle, SignatureField, Signer } from '../types';
-import { clampFieldGeometry, resizeFieldFromHandle } from '../utils/workflow';
+import {
+  buildSignatureCaptionText,
+  clampFieldGeometry,
+  resizeFieldFromHandle,
+} from '../utils/workflow';
 import { TabularSheetPreview } from './TabularSheetPreview';
 
 interface DocumentCanvasProps {
@@ -340,6 +344,30 @@ export function DocumentCanvas({
                   </div>
                 )}
               </div>
+
+              {/* Customizable Signature Caption below applied signature/stamp image */}
+              {field.value &&
+                field.value.startsWith('data:image/') &&
+                field.signedAt &&
+                (() => {
+                  const caption = buildSignatureCaptionText({
+                    settings: field.captionSettings,
+                    signerName: field.appliedByName || signer?.name,
+                    roleTitle: signer?.roleTitle,
+                    onBehalfOfName: field.onBehalfOfName,
+                    signedAt: field.signedAt,
+                  });
+                  if (!caption) return null;
+                  return (
+                    <div
+                      dir="rtl"
+                      style={{ fontSize: `${Math.max(8, Math.round(9 * zoom))}px` }}
+                      className="absolute top-full right-0 mt-0.5 text-right font-medium text-slate-600 whitespace-nowrap pointer-events-none leading-tight"
+                    >
+                      {caption}
+                    </div>
+                  );
+                })()}
 
               {/* Signed checkmark corner indicator in prepare mode */}
               {isSigned && mode === 'prepare' && (

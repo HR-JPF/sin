@@ -3,7 +3,9 @@ import { PDFDocument } from 'pdf-lib';
 import QRCode from 'qrcode';
 import type { DocumentPage, Envelope, SignatureField } from '../types';
 import {
+  buildSignatureCaptionText,
   formatArabicDateTime,
+  formatGregorianDate,
   getEffectiveAppBaseUrl,
   resolveTabularSignerName,
 } from './workflow';
@@ -195,7 +197,7 @@ export async function parseDocxFileToPages(
         title: cleanTitle,
         refCode: `DOCX-${new Date().getFullYear()}`,
         companyName,
-        dateLabel: new Date().toLocaleDateString('ar-SA-u-nu-latn'),
+        dateLabel: formatGregorianDate(new Date()),
         paragraphs: chunk,
         footerNote: `مستند وورد مستورد (${file.name}) — صفحة ${pages.length + 1}`,
       },
@@ -723,14 +725,20 @@ async function renderPageWithSignaturesToPng(
         ctx.drawImage(sigImg, dx, dy, drawW, drawH);
 
         if (field.signedAt) {
-          ctx.direction = 'rtl';
-          ctx.textAlign = 'right';
-          ctx.fillStyle = '#475569';
-          ctx.font = '500 9px "IBM Plex Sans Arabic", sans-serif';
-          const caption = field.onBehalfOfName
-            ? `${field.appliedByName || ''} (بالتفويض عن ${field.onBehalfOfName}) · ${formatArabicDateTime(field.signedAt)}`
-            : `${field.appliedByName || signer?.name || ''} · ${formatArabicDateTime(field.signedAt)}`;
-          ctx.fillText(caption, fx + fw, fy + fh + 11);
+          const caption = buildSignatureCaptionText({
+            settings: field.captionSettings,
+            signerName: field.appliedByName || signer?.name,
+            roleTitle: signer?.roleTitle,
+            onBehalfOfName: field.onBehalfOfName,
+            signedAt: field.signedAt,
+          });
+          if (caption) {
+            ctx.direction = 'rtl';
+            ctx.textAlign = 'right';
+            ctx.fillStyle = '#475569';
+            ctx.font = '500 9px "IBM Plex Sans Arabic", sans-serif';
+            ctx.fillText(caption, fx + fw, fy + fh + 11);
+          }
         }
       } catch {
         // ignore broken signature image

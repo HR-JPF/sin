@@ -1,8 +1,9 @@
 import 'dotenv/config';
-import express from 'express';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import { z } from 'zod';
 
@@ -10,32 +11,97 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
-const DATA_DIR = path.resolve(__dirname, '.data');
-const STORE_PATH = path.resolve(DATA_DIR, 'wathiq-store.json');
 
-function ensureDataDir(): void {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+function loadFirebaseProjectId(): string {
+  try {
+    const cfgPath = path.resolve(__dirname, 'firebase-applet-config.json');
+    const raw = fs.readFileSync(cfgPath, 'utf8');
+    const parsed = JSON.parse(raw) as { projectId?: string };
+    return typeof parsed.projectId === 'string' ? parsed.projectId.trim() : '';
+  } catch {
+    return '';
   }
 }
 
-function readStore(): Record<string, unknown> | null {
+const FIREBASE_PROJECT_ID = loadFirebaseProjectId();
+const GOOGLE_CERTS_URL =
+  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
+
+let cachedCerts: Record<string, string> | null = null;
+let certsExpiresAtMs = 0;
+
+async function getGooglePublicCerts(): Promise<Record<string, string>> {
+  const now = Date.now();
+  if (cachedCerts && now < certsExpiresAtMs) {
+    return cachedCerts;
+  }
+  const response = await fetch(GOOGLE_CERTS_URL);
+  if (!response.ok) {
+    throw new Error('Failed to fetch Google public signing certificates');
+  }
+  const cacheControl = response.headers.get('cache-control') || '';
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const maxAgeSec = maxAgeMatch ? Math.max(60, Math.min(86400, Number(maxAgeMatch[1]))) : 3600;
+  const certs = (await response.json()) as Record<string, string>;
+  cachedCerts = certs;
+  certsExpiresAtMs = now + maxAgeSec * 1000;
+  return certs;
+}
+
+function decodeBase64UrlJson<T>(segment: string): T | null {
   try {
-    if (!fs.existsSync(STORE_PATH)) return null;
-    const raw = fs.readFileSync(STORE_PATH, 'utf8');
-    return JSON.parse(raw) as Record<string, unknown>;
+    const raw = Buffer.from(segment, 'base64url').toString('utf8');
+    return JSON.parse(raw) as T;
   } catch {
     return null;
   }
 }
 
-function writeStore(payload: Record<string, unknown>): void {
-  ensureDataDir();
-  const safePath = path.resolve(STORE_PATH);
-  if (!safePath.startsWith(DATA_DIR + path.sep)) {
-    throw new Error('Invalid store path');
+async function verifyFirebaseIdToken(
+  idToken: string
+): Promise<{ uid: string; email?: string } | null> {
+  if (!FIREBASE_PROJECT_ID || !idToken || idToken.length > 8192) return null;
+  const parts = idToken.split('.');
+  if (parts.length !== 3) return null;
+
+  const [headerB64, payloadB64, sigB64] = parts;
+  const header = decodeBase64UrlJson<{ alg?: string; kid?: string }>(headerB64);
+  const payload = decodeBase64UrlJson<{
+    aud?: string;
+    iss?: string;
+    sub?: string;
+    exp?: number;
+    iat?: number;
+    email?: string;
+  }>(payloadB64);
+
+  if (!header || !payload) return null;
+  if (header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid) return null;
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (payload.aud !== FIREBASE_PROJECT_ID) return null;
+  if (payload.iss !== `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`) return null;
+  if (typeof payload.sub !== 'string' || payload.sub.length === 0 || payload.sub.length > 128) {
+    return null;
   }
-  fs.writeFileSync(safePath, JSON.stringify(payload, null, 2), 'utf8');
+  if (typeof payload.exp !== 'number' || payload.exp <= nowSec) return null;
+  if (typeof payload.iat !== 'number' || payload.iat > nowSec + 300) return null;
+
+  try {
+    const certs = await getGooglePublicCerts();
+    const certPem = certs[header.kid];
+    if (!certPem) return null;
+
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(`${headerB64}.${payloadB64}`);
+    verifier.end();
+    const signature = Buffer.from(sigB64, 'base64url');
+    if (!verifier.verify(certPem, signature)) return null;
+
+    return { uid: payload.sub, email: payload.email };
+  } catch {
+    return null;
+  }
 }
 
 function sanitizePhoneDigits(phone: string): string {
@@ -48,15 +114,21 @@ function isSafeHttpsWebhook(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== 'https:') return false;
-    const host = parsed.hostname.toLowerCase();
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
     if (
       host === 'localhost' ||
       host === '127.0.0.1' ||
       host === '0.0.0.0' ||
       host === '::1' ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
       host.startsWith('10.') ||
+      host.startsWith('127.') ||
       host.startsWith('192.168.') ||
       host.startsWith('169.254.') ||
+      host.startsWith('fe80:') ||
+      host.startsWith('fc00:') ||
+      host.startsWith('fd') ||
       /^172\.(1[6-9]|2\d|3[01])\./.test(host)
     ) {
       return false;
@@ -77,15 +149,16 @@ const whatsappSendSchema = z.object({
   channel: z.enum(['cloud_api', 'webhook']).default('cloud_api'),
 });
 
-const storePayloadSchema = z.object({
-  envelopes: z.array(z.record(z.string(), z.unknown())).max(200),
-  templates: z.array(z.record(z.string(), z.unknown())).max(100),
-  whatsappLogs: z.array(z.record(z.string(), z.unknown())).max(500),
-});
-
 async function startServer(): Promise<void> {
   const app = express();
-  app.use(express.json({ limit: '25mb' }));
+  app.disable('x-powered-by');
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    next();
+  });
+  app.use(express.json({ limit: '1mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, timestamp: new Date().toISOString() });
@@ -107,6 +180,17 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/whatsapp/send', async (req, res) => {
+    const authHeader = req.headers.authorization || '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    const verifiedUser = bearerMatch ? await verifyFirebaseIdToken(bearerMatch[1].trim()) : null;
+    if (!verifiedUser) {
+      res.status(401).json({
+        ok: false,
+        error: 'يجب تسجيل الدخول بحساب معتمد قبل إرسال إشعارات الواتساب عبر الخادم.',
+      });
+      return;
+    }
+
     const parsed = whatsappSendSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({
@@ -203,6 +287,7 @@ async function startServer(): Promise<void> {
             recipientName,
             to: digits,
             message,
+            requestedByUid: verifiedUser.uid,
             timestamp,
           }),
         });
@@ -248,29 +333,6 @@ async function startServer(): Promise<void> {
       payloadPreview: graphPayload,
       timestamp,
     });
-  });
-
-  app.get('/api/store', (_req, res) => {
-    const data = readStore();
-    if (!data) {
-      res.json({ initialized: false, data: null });
-      return;
-    }
-    res.json({ initialized: true, data });
-  });
-
-  app.put('/api/store', (req, res) => {
-    const parsed = storePayloadSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ ok: false, error: 'صيغة البيانات غير صالحة للحفظ.' });
-      return;
-    }
-    try {
-      writeStore(parsed.data);
-      res.json({ ok: true, savedAt: new Date().toISOString() });
-    } catch {
-      res.status(500).json({ ok: false, error: 'تعذر حفظ البيانات على الخادم.' });
-    }
   });
 
   const isProd = process.env.NODE_ENV === 'production';

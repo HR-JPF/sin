@@ -3,8 +3,6 @@ import type {
   Department,
   DirectoryMember,
   Envelope,
-  MemberAdminInviteMeta,
-  MemberInvitation,
   OfficialStamp,
   SignatureChangeRequest,
   UserProfile,
@@ -513,39 +511,6 @@ export const INITIAL_DEMO_SUPERVISOR_USER: UserProfile = {
   createdAt: '2026-10-15T08:00:00.000Z',
   updatedAt: '2026-11-26T10:00:00.000Z',
 };
-
-export const INITIAL_INVITATIONS: MemberInvitation[] = [
-  {
-    token: 'INV-DEMO2026YASR',
-    orgId: ORG_ID,
-    memberId: 'mem-yasser',
-    memberName: 'ياسر الغامدي',
-    roleTitle: 'محلل مالي وميزانية',
-    departmentId: 'dept-fin',
-    departmentName: 'الإدارة المالية',
-    role: 'employee',
-    verificationMode: 'random_code',
-    // SHA-256('INV-DEMO2026YASR:W7K4')
-    verificationHash: 'acb27ac34beaa292d4416ac6255467ffdcc31201b2a5320d5aabe5f16bfc4dd2',
-    status: 'pending',
-    expiresAt: new Date(Date.now() + 72 * 3600 * 1000).toISOString(),
-    createdByUid: 'demo-admin',
-    createdAt: '2026-12-01T08:00:00.000Z',
-    updatedAt: '2026-12-01T08:00:00.000Z',
-  },
-];
-
-export const INITIAL_ADMIN_INVITE_META: MemberAdminInviteMeta[] = [
-  {
-    memberId: 'mem-yasser',
-    orgId: ORG_ID,
-    phone: '+966558887766',
-    email: 'yasser.ghamdi@afaq-corp.sa',
-    tempPassword: 'Wt7kP4mN',
-    status: 'pending',
-    updatedAt: '2026-12-01T08:00:00.000Z',
-  },
-];
 
 export const DEFAULT_FINANCIAL_COMMITMENT_TEMPLATE: WordTemplate = {
   id: 'tpl-financial-commitment',

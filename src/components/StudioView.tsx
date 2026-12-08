@@ -50,6 +50,7 @@ import type {
   FieldType,
   NoteType,
   OfficialStamp,
+  SignatureCaptionSettings,
   SignatureField,
   Signer,
   SignerRole,
@@ -57,8 +58,10 @@ import type {
   WordTemplate,
 } from '../types';
 import {
+  buildSignatureCaptionText,
   buildTabularDefaultFields,
   buildTemplatePage,
+  buildWorkflowSignersAndFields,
   canDeleteEnvelope,
   canSignerSignNow,
   canUserSignWithFixedSignature,
@@ -66,6 +69,7 @@ import {
   clampFieldGeometry,
   computeSlaStatus,
   formatArabicDateTime,
+  formatGregorianDate,
   getActiveSigner,
   getSignerColor,
   getSignerFieldCompletion,
@@ -74,6 +78,7 @@ import {
   normalizeSignerOrders,
   reorderSignersById,
   resolveEffectiveSigner,
+  resolveSignatureCaptionSettings,
   syncSignerTurnStatuses,
 } from '../utils/workflow';
 import {
@@ -357,88 +362,17 @@ export function StudioView({
   };
 
   const handleApplyWorkflow = (wf: ApprovalWorkflow) => {
-    const newSigners: Signer[] = [];
-    let newFields: SignatureField[] = [];
-    const signerSteps = wf.steps.filter((s) => s.role === 'signer');
     const tabularPlacements =
       linkedTemplate?.tabularConfig?.defaultFieldPlacements ||
       currentPage?.templateSnapshot?.tabularConfig?.defaultFieldPlacements;
 
-    wf.steps.forEach((step, idx) => {
-      const member = directory.find((m) => m.memberId === step.memberId);
-      const sigId = `sig-wf-${Date.now()}-${idx}`;
-      newSigners.push({
-        id: sigId,
-        memberId: step.memberId,
-        isExternal: false,
-        name: member?.name || step.name,
-        roleTitle: member?.roleTitle || step.roleTitle,
-        department: member?.departmentName || step.departmentName,
-        phone: member?.phone || '+966500000000',
-        role: step.role,
-        order: step.order,
-        color: getSignerColor(idx),
-        status: 'waiting',
-      });
-
-      if (step.role === 'signer' && !tabularPlacements) {
-        const sIdx = signerSteps.findIndex((ss) => ss === step);
-        const cols = Math.max(1, signerSteps.length);
-        const colW = Math.min(24, Math.floor(84 / cols));
-        const xPos = Math.max(6, 92 - (sIdx + 1) * (colW + 3));
-
-        newFields.push(
-          clampFieldGeometry({
-            id: `fld-wf-sig-${Date.now()}-${idx}`,
-            signerId: sigId,
-            type: 'signature',
-            page: 1,
-            x: xPos,
-            y: 70,
-            width: colW,
-            height: 9,
-            label: `توقيع ${member?.name || step.name}`,
-            required: true,
-          })
-        );
-
-        if (step.includeStamp) {
-          newFields.push(
-            clampFieldGeometry({
-              id: `fld-wf-st-${Date.now()}-${idx}`,
-              signerId: sigId,
-              type: 'stamp',
-              page: 1,
-              x: xPos,
-              y: 80,
-              width: Math.min(18, colW),
-              height: 8,
-              label: `ختم ${member?.departmentName || step.departmentName}`,
-              required: true,
-            })
-          );
-        }
-
-        if (step.includeDate) {
-          newFields.push(
-            clampFieldGeometry({
-              id: `fld-wf-dt-${Date.now()}-${idx}`,
-              signerId: sigId,
-              type: 'date',
-              page: 1,
-              x: xPos,
-              y: step.includeStamp ? 89 : 80,
-              width: Math.min(16, colW),
-              height: 4.5,
-              label: 'تاريخ التوقيع',
-              required: true,
-            })
-          );
-        }
-      }
+    const built = buildWorkflowSignersAndFields(wf, directory, {
+      idPrefix: `wf-${Date.now()}`,
+      skipDefaultFields: Boolean(tabularPlacements),
     });
 
-    const synced = syncSignerTurnStatuses(newSigners, wf.enforceSequence, envelope.status);
+    const synced = syncSignerTurnStatuses(built.signers, wf.enforceSequence, envelope.status);
+    let newFields = built.fields;
     if (tabularPlacements && tabularPlacements.length > 0) {
       newFields = buildTabularDefaultFields(tabularPlacements, synced, `fld-tab-${Date.now()}`);
     }
@@ -677,18 +611,29 @@ export function StudioView({
     extra?: { appliedByName?: string; onBehalfOfName?: string; stampName?: string }
   ) => {
     const now = new Date().toISOString();
-    const updatedFields = envelope.fields.map((f) =>
-      f.id === field.id
-        ? {
-            ...f,
-            value,
-            signedAt: now,
-            appliedByName: extra?.appliedByName || actingSigner?.name,
-            onBehalfOfName: extra?.onBehalfOfName,
-            stampName: extra?.stampName,
-          }
-        : f
-    );
+    const updatedFields = envelope.fields.map((f) => {
+      if (f.id !== field.id) return f;
+      const nextField: SignatureField = {
+        ...f,
+        value,
+        signedAt: now,
+      };
+      const resolvedAppliedBy = extra?.appliedByName || actingSigner?.name;
+      if (resolvedAppliedBy) {
+        nextField.appliedByName = resolvedAppliedBy;
+      }
+      if (extra?.onBehalfOfName) {
+        nextField.onBehalfOfName = extra.onBehalfOfName;
+      } else {
+        delete nextField.onBehalfOfName;
+      }
+      if (extra?.stampName) {
+        nextField.stampName = extra.stampName;
+      } else {
+        delete nextField.stampName;
+      }
+      return nextField;
+    });
     mutateEnvelope({ fields: updatedFields });
     setSigningAlert(null);
   };
@@ -734,8 +679,7 @@ export function StudioView({
     }
 
     if (field.type === 'date') {
-      const d = new Date();
-      const today = `${d.getFullYear()}/${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')}`;
+      const today = formatGregorianDate(new Date());
       applyFieldValue(field, today, {
         appliedByName: effectiveDelegation.effectiveMember?.name || actingSigner.name,
         onBehalfOfName: effectiveDelegation.isDelegated ? actingSigner.name : undefined,
@@ -763,11 +707,12 @@ export function StudioView({
 
     let nextSigners = envelope.signers.map((s) => {
       if (s.id !== actingSigner.id) return s;
+      const resolvedSigUrl = signerSigField?.value || s.signatureDataUrl;
       return {
         ...s,
         status: 'signed' as const,
         signedAt: now,
-        signatureDataUrl: signerSigField?.value || s.signatureDataUrl,
+        ...(resolvedSigUrl ? { signatureDataUrl: resolvedSigUrl } : {}),
         ...(isDelegated && eff
           ? {
               signedByDelegateMemberId: eff.memberId,
@@ -2124,6 +2069,113 @@ export function StudioView({
                       </div>
                     </div>
                   </div>
+
+                  {(selectedField.type === 'signature' || selectedField.type === 'stamp') &&
+                    (() => {
+                      const resolvedCap = resolveSignatureCaptionSettings(
+                        selectedField.captionSettings
+                      );
+                      const ownerSigner = envelope.signers.find(
+                        (s) => s.id === selectedField.signerId
+                      );
+                      const updateCaption = (patch: Partial<SignatureCaptionSettings>) => {
+                        const nextCap = resolveSignatureCaptionSettings({
+                          ...resolvedCap,
+                          ...patch,
+                        });
+                        handleUpdateField(selectedField.id, { captionSettings: nextCap });
+                      };
+                      const applyCaptionToAll = () => {
+                        const updatedFields = envelope.fields.map((f) =>
+                          f.type === 'signature' || f.type === 'stamp'
+                            ? { ...f, captionSettings: resolvedCap }
+                            : f
+                        );
+                        mutateEnvelope({ fields: updatedFields });
+                      };
+                      const previewText = buildSignatureCaptionText({
+                        settings: resolvedCap,
+                        signerName:
+                          selectedField.appliedByName || ownerSigner?.name || 'اسم الموقّع',
+                        roleTitle: ownerSigner?.roleTitle,
+                        onBehalfOfName: selectedField.onBehalfOfName,
+                        signedAt: selectedField.signedAt || new Date().toISOString(),
+                      });
+
+                      return (
+                        <div className="space-y-2.5 pt-2 border-t border-slate-200">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="text-[11px] font-bold text-slate-800">
+                              النص أسفل التوقيع
+                            </div>
+                            <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-700 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={resolvedCap.enabled}
+                                onChange={(e) => updateCaption({ enabled: e.target.checked })}
+                                className="accent-[#0F766E]"
+                              />
+                              <span>{resolvedCap.enabled ? 'إظهار' : 'إخفاء'}</span>
+                            </label>
+                          </div>
+
+                          {resolvedCap.enabled && (
+                            <div className="grid grid-cols-2 gap-2 text-[11px] text-slate-700">
+                              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={resolvedCap.showName}
+                                  onChange={(e) => updateCaption({ showName: e.target.checked })}
+                                  className="accent-[#0F766E]"
+                                />
+                                <span>الاسم</span>
+                              </label>
+                              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={Boolean(resolvedCap.showRoleTitle)}
+                                  onChange={(e) =>
+                                    updateCaption({ showRoleTitle: e.target.checked })
+                                  }
+                                  className="accent-[#0F766E]"
+                                />
+                                <span>المسمى الوظيفي</span>
+                              </label>
+                              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={resolvedCap.showDate}
+                                  onChange={(e) => updateCaption({ showDate: e.target.checked })}
+                                  className="accent-[#0F766E]"
+                                />
+                                <span>التاريخ (ميلادي)</span>
+                              </label>
+                              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={resolvedCap.showTime}
+                                  onChange={(e) => updateCaption({ showTime: e.target.checked })}
+                                  className="accent-[#0F766E]"
+                                />
+                                <span>الوقت</span>
+                              </label>
+                            </div>
+                          )}
+
+                          <div className="rounded-md bg-slate-50 border border-slate-200 px-2.5 py-1.5 text-[10px] text-slate-600 truncate">
+                            {previewText || 'مخفي — سيظهر التوقيع فقط بدون نص أسفله'}
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={applyCaptionToAll}
+                            className="w-full rounded-md border border-slate-200 bg-white hover:border-[#0F766E] hover:text-[#0F766E] py-1.5 text-[11px] font-semibold text-slate-700 cursor-pointer"
+                          >
+                            تطبيق هذا الإعداد على جميع التوقيعات بالمستند
+                          </button>
+                        </div>
+                      );
+                    })()}
                 </div>
               ) : (
                 <div className="py-12 text-center space-y-2">

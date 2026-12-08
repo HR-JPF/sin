@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import {
   buildInitialTemplateVariables,
   buildMemberCredentialsWhatsApp,
   buildMemberInviteWhatsApp,
   buildShortInviteUrl,
+  buildSignatureCaptionText,
   buildTabularDefaultFields,
   buildVerificationRecord,
   buildWhatsAppNotification,
+  buildWorkflowSignersAndFields,
   canDeleteEnvelope,
   canDeleteMember,
   canSignerSignNow,
@@ -22,6 +25,8 @@ import {
   computeSlaStatus,
   extractPhoneLast4,
   extractTemplateVariables,
+  formatArabicDateTime,
+  formatGregorianDate,
   generateActivationCode,
   generateInviteToken,
   generateTemporaryPassword,
@@ -37,15 +42,19 @@ import {
   interpolateTemplateText,
   isDevPreviewOrigin,
   isInviteValid,
+  isVerificationRecordStale,
   moveSignerInSequence,
+  moveWorkflowStep,
   normalizeChallengeInput,
   normalizePersonName,
   normalizePublicBaseUrl,
   normalizeWhatsAppPhone,
+  normalizeWorkflowSteps,
   reorderSignersById,
   resizeFieldFromHandle,
   resolveEffectiveSigner,
   resolveTabularSignerName,
+  sanitizeFirestorePayload,
   syncSignerTurnStatuses,
   validateNewPassword,
   verifyInviteChallenge,
@@ -601,7 +610,8 @@ test('member invite challenge hashing supports random 4-char codes, phone last-4
   const demoToken = 'INV-DEMO2026YASR';
   const expectedHash = await hashInviteVerificationCode(demoToken, 'W7K4');
   assert.equal(expectedHash.length, 64);
-  assert.equal(expectedHash, 'acb27ac34beaa292d4416ac6255467ffdcc31201b2a5320d5aabe5f16bfc4dd2');
+  const referenceSha256 = createHash('sha256').update(`${demoToken}:W7K4`).digest('hex');
+  assert.equal(expectedHash, referenceSha256);
 
   assert.equal(await verifyInviteChallenge(demoToken, 'w7k4', expectedHash), true);
   assert.equal(await verifyInviteChallenge(demoToken, 'W7K٤', expectedHash), true);
@@ -1031,6 +1041,258 @@ test('all sequential signers (Omar, Abdulrahman, Ali) are indexed and can view t
     ),
     false
   );
+});
+
+test('sanitizeFirestorePayload recursively strips nested undefined in fields/signers while preserving sentinels', () => {
+  class MockServerTimestamp {
+    readonly _methodName = 'serverTimestamp';
+  }
+  const sentinel = new MockServerTimestamp();
+  const rawPayload = {
+    id: 'env-6453',
+    returnReason: undefined,
+    updatedAt: sentinel,
+    fields: [
+      {
+        id: 'fld-1',
+        value: 'data:image/png;base64,AAA',
+        signedAt: '2026-12-08T05:13:28.000Z',
+        appliedByName: 'علي زين',
+        onBehalfOfName: undefined,
+        stampName: undefined,
+      },
+    ],
+    signers: [
+      {
+        id: 'sig-1',
+        name: 'علي زين',
+        status: 'signed',
+        signatureDataUrl: undefined,
+      },
+    ],
+  };
+
+  const clean = sanitizeFirestorePayload(rawPayload);
+  assert.equal('returnReason' in clean, false);
+  assert.equal(clean.updatedAt, sentinel);
+
+  const cleanFields = clean.fields as Array<Record<string, unknown>>;
+  assert.equal(cleanFields.length, 1);
+  assert.equal('onBehalfOfName' in cleanFields[0], false);
+  assert.equal('stampName' in cleanFields[0], false);
+  assert.equal(cleanFields[0].appliedByName, 'علي زين');
+
+  const cleanSigners = clean.signers as Array<Record<string, unknown>>;
+  assert.equal('signatureDataUrl' in cleanSigners[0], false);
+  assert.equal(cleanSigners[0].status, 'signed');
+});
+
+test('completed VerificationRecord matches Firestore schema and stale QR records are detected', () => {
+  const completedEnv = {
+    id: 'env-6453',
+    orgId: 'afaq-corp',
+    referenceNumber: 'DOC-2026-6453',
+    verificationCode: 'WTHQ-N87YKKNN',
+    title: 'توقيع',
+    sourceType: 'image',
+    fileName: 'توقيع.jpeg',
+    pages: [],
+    status: 'completed',
+    enforceSequence: true,
+    createdBy: 'saleh noor',
+    createdAt: '2026-12-08T05:12:20.000Z',
+    updatedAt: '2026-12-08T05:13:31.000Z',
+    signers: [
+      makeSigner({
+        id: 'sig-1',
+        name: 'علي زين',
+        roleTitle: 'مدير الاداره',
+        department: 'الموارد البشرية',
+        order: 1,
+        status: 'signed',
+        signedAt: '2026-12-08T05:13:31.000Z',
+      }),
+    ],
+    fields: [],
+    notes: [],
+    events: [
+      {
+        id: 'ev-complete',
+        type: 'completed',
+        actorName: 'منصة وثّق',
+        timestamp: '2026-12-08T05:13:31.000Z',
+        details: 'اكتملت جميع التوقيعات',
+        channel: 'platform',
+      },
+    ],
+  } as Envelope;
+
+  const expected = buildVerificationRecord(completedEnv);
+  const allowedKeys = new Set([
+    'verificationCode',
+    'referenceNumber',
+    'title',
+    'status',
+    'organizationName',
+    'signersSummary',
+    'completedAt',
+    'updatedAt',
+  ]);
+  for (const key of Object.keys(expected)) {
+    assert.ok(allowedKeys.has(key), `Unexpected key in VerificationRecord: ${key}`);
+  }
+  assert.equal(expected.status, 'completed');
+  assert.equal(expected.completedAt, '2026-12-08T05:13:31.000Z');
+  assert.equal(expected.signersSummary[0].status, 'signed');
+  assert.equal(expected.signersSummary[0].signedAt, '2026-12-08T05:13:31.000Z');
+
+  // Stale cloud record stuck at in_progress / active must be detected
+  const staleCloud = {
+    ...expected,
+    status: 'in_progress' as const,
+    completedAt: undefined,
+    signersSummary: [
+      {
+        ...expected.signersSummary[0],
+        status: 'active' as const,
+        signedAt: undefined,
+      },
+    ],
+  };
+  assert.equal(isVerificationRecordStale(staleCloud, expected), true);
+  assert.equal(isVerificationRecordStale(null, expected), true);
+  assert.equal(isVerificationRecordStale(expected, expected), false);
+});
+
+test('Gregorian DD/MM/YYYY date formatting and customizable signature captions', () => {
+  const sampleDate = new Date(2026, 11, 8, 8, 13, 28); // Dec 8, 2026 08:13:28 local
+  const iso = sampleDate.toISOString();
+
+  assert.equal(formatGregorianDate(sampleDate), '08/12/2026');
+  const fullFormatted = formatArabicDateTime(iso);
+  assert.equal(fullFormatted, '08/12/2026 · 08:13:28');
+  assert.equal(/ديسمبر|يناير|فبراير/.test(fullFormatted), false);
+
+  // Hidden caption returns null
+  assert.equal(
+    buildSignatureCaptionText({
+      settings: { enabled: false, showName: true, showDate: true, showTime: true },
+      signerName: 'علي زين',
+      signedAt: iso,
+    }),
+    null
+  );
+
+  // Custom: Name + Role + Gregorian Date only (no time)
+  assert.equal(
+    buildSignatureCaptionText({
+      settings: {
+        enabled: true,
+        showName: true,
+        showRoleTitle: true,
+        showDate: true,
+        showTime: false,
+      },
+      signerName: 'علي زين',
+      roleTitle: 'مدير الإدارة',
+      signedAt: iso,
+    }),
+    'علي زين · مدير الإدارة · 08/12/2026'
+  );
+
+  // Custom: Date only
+  assert.equal(
+    buildSignatureCaptionText({
+      settings: { enabled: true, showName: false, showDate: true, showTime: false },
+      signerName: 'علي زين',
+      signedAt: iso,
+    }),
+    '08/12/2026'
+  );
+});
+
+test('workflow step editing: reordering, normalization, custom placement, and caption inheritance', () => {
+  const initialSteps = normalizeWorkflowSteps([
+    {
+      order: 1,
+      memberId: 'm-1',
+      name: 'عمر',
+      roleTitle: 'مدير',
+      departmentName: 'المشتريات',
+      role: 'signer',
+      defaultPage: 2,
+      defaultX: 68,
+      defaultY: 74,
+      captionSettings: {
+        enabled: true,
+        showName: true,
+        showRoleTitle: false,
+        showDate: true,
+        showTime: false,
+      },
+    },
+    {
+      order: 2,
+      memberId: 'm-2',
+      name: 'علي زين',
+      roleTitle: 'مدير الإدارة',
+      departmentName: 'الموارد البشرية',
+      role: 'signer',
+      includeStamp: true,
+      includeDate: true,
+      defaultPage: 1,
+      defaultX: 12,
+      defaultY: 80,
+      captionSettings: {
+        enabled: false,
+        showName: false,
+        showDate: false,
+        showTime: false,
+      },
+    },
+    {
+      order: 0,
+      memberId: 'm-3',
+      name: 'سارة',
+      roleTitle: 'منسق',
+      departmentName: 'العمليات',
+      role: 'cc',
+      includeStamp: true,
+    },
+  ]);
+
+  assert.equal(initialSteps[2].order, 0);
+  assert.equal(initialSteps[2].includeStamp, false);
+
+  // Move step index 1 (علي زين) up to index 0
+  const reordered = moveWorkflowStep(initialSteps, 1, 'up');
+  assert.equal(reordered[0].memberId, 'm-2');
+  assert.equal(reordered[0].order, 1);
+  assert.equal(reordered[1].memberId, 'm-1');
+  assert.equal(reordered[1].order, 2);
+
+  // Applying edited workflow builds signers & fields with exact custom positions and captionSettings
+  const built = buildWorkflowSignersAndFields(
+    { enforceSequence: true, steps: reordered },
+    [],
+    { idPrefix: 'test' }
+  );
+  assert.equal(built.signers.length, 3);
+  assert.equal(built.signers[0].name, 'علي زين');
+  assert.equal(built.signers[0].order, 1);
+
+  const aliSig = built.fields.find((f) => f.signerId === built.signers[0].id && f.type === 'signature');
+  assert.ok(aliSig);
+  assert.equal(aliSig.x, 12);
+  assert.equal(aliSig.y, 80);
+  assert.equal(aliSig.captionSettings?.enabled, false);
+
+  const omarSig = built.fields.find((f) => f.signerId === built.signers[1].id && f.type === 'signature');
+  assert.ok(omarSig);
+  assert.equal(omarSig.page, 2);
+  assert.equal(omarSig.x, 68);
+  assert.equal(omarSig.y, 74);
+  assert.equal(omarSig.captionSettings?.showTime, false);
 });
 
 

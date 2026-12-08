@@ -1,20 +1,27 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ArrowRight, CheckCircle2, Clock, QrCode, ShieldCheck, XCircle, RotateCcw } from 'lucide-react';
 import type { VerificationRecord } from '../types';
 import { fetchVerificationRecordCloud } from '../services/firestoreService';
 import { generateVerificationQrDataUrl } from '../utils/documentRender';
-import { formatArabicDateTime } from '../utils/workflow';
+import { formatArabicDateTime, isVerificationRecordStale } from '../utils/workflow';
 
 interface QrVerifyViewProps {
   code: string;
   localFallbackRecord?: VerificationRecord | null;
+  onSyncStaleRecord?: () => Promise<void> | void;
   onExitVerify: () => void;
 }
 
-export function QrVerifyView({ code, localFallbackRecord, onExitVerify }: QrVerifyViewProps) {
+export function QrVerifyView({
+  code,
+  localFallbackRecord,
+  onSyncStaleRecord,
+  onExitVerify,
+}: QrVerifyViewProps) {
   const [record, setRecord] = useState<VerificationRecord | null>(localFallbackRecord || null);
   const [loading, setLoading] = useState(!localFallbackRecord);
   const [qrUrl, setQrUrl] = useState<string>('');
+  const syncedOnceRef = useRef<string | null>(null);
 
   useEffect(() => {
     let mounted = true;
@@ -27,7 +34,15 @@ export function QrVerifyView({ code, localFallbackRecord, onExitVerify }: QrVeri
     fetchVerificationRecordCloud(code)
       .then((cloudRec) => {
         if (!mounted) return;
-        if (cloudRec) {
+        if (localFallbackRecord && isVerificationRecordStale(cloudRec, localFallbackRecord)) {
+          setRecord(localFallbackRecord);
+          if (onSyncStaleRecord && syncedOnceRef.current !== code) {
+            syncedOnceRef.current = code;
+            Promise.resolve(onSyncStaleRecord()).catch((err) =>
+              console.warn('Auto-resync of verification record skipped:', err)
+            );
+          }
+        } else if (cloudRec) {
           setRecord(cloudRec);
         } else if (localFallbackRecord) {
           setRecord(localFallbackRecord);
@@ -35,13 +50,16 @@ export function QrVerifyView({ code, localFallbackRecord, onExitVerify }: QrVeri
         setLoading(false);
       })
       .catch(() => {
-        if (mounted) setLoading(false);
+        if (mounted) {
+          if (localFallbackRecord) setRecord(localFallbackRecord);
+          setLoading(false);
+        }
       });
 
     return () => {
       mounted = false;
     };
-  }, [code, localFallbackRecord]);
+  }, [code, localFallbackRecord, onSyncStaleRecord]);
 
   const statusMeta = (status: VerificationRecord['status']) => {
     switch (status) {
@@ -117,6 +135,11 @@ export function QrVerifyView({ code, localFallbackRecord, onExitVerify }: QrVeri
                           {record.verificationCode}
                         </span>
                       </div>
+                      {record.status === 'completed' && record.completedAt && (
+                        <div className="text-[11px] font-mono tabular-nums text-emerald-700 font-medium">
+                          تاريخ الاعتماد النهائي: {formatArabicDateTime(record.completedAt)}
+                        </div>
+                      )}
                     </div>
                     {qrUrl && (
                       <div className="p-2 bg-white border border-slate-200 rounded-lg shrink-0 text-center">
@@ -158,12 +181,14 @@ export function QrVerifyView({ code, localFallbackRecord, onExitVerify }: QrVeri
                             </div>
                           </div>
                           <div className="text-left">
-                            {s.status === 'signed' && s.signedAt ? (
+                            {s.status === 'signed' ? (
                               <div className="text-emerald-700 font-semibold">
                                 تم التوقيع
-                                <div className="font-mono text-[10px] tabular-nums text-slate-500 font-normal">
-                                  {formatArabicDateTime(s.signedAt)}
-                                </div>
+                                {s.signedAt && (
+                                  <div className="font-mono text-[10px] tabular-nums text-slate-500 font-normal">
+                                    {formatArabicDateTime(s.signedAt)}
+                                  </div>
+                                )}
                               </div>
                             ) : s.role === 'cc' ? (
                               <span className="text-slate-500">نسخة للاطلاع</span>

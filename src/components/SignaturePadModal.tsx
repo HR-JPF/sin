@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Check, Eraser, PenTool, Type, Upload, X } from 'lucide-react';
 import type { FieldType } from '../types';
+import { formatGregorianDate } from '../utils/workflow';
 
 interface SignaturePadModalProps {
   isOpen: boolean;
@@ -31,7 +32,7 @@ export function SignaturePadModal({
   const [uploadedUrl, setUploadedUrl] = useState<string>('');
   const [hasDrawn, setHasDrawn] = useState(false);
   const [textInputVal, setTextInputVal] = useState(
-    fieldType === 'date' ? new Date().toLocaleDateString('ar-SA-u-nu-latn') : ''
+    fieldType === 'date' ? formatGregorianDate(new Date()) : ''
   );
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -44,7 +45,7 @@ export function SignaturePadModal({
       setUploadedUrl('');
       setTextInputVal(
         fieldType === 'date'
-          ? new Date().toLocaleDateString('ar-SA-u-nu-latn')
+          ? formatGregorianDate(new Date())
           : fieldType === 'initials'
           ? signerName
               .split(/\s+/)

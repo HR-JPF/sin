@@ -57,6 +57,7 @@ import {
   getDefaultEnvelopeVisibility,
   getEffectiveUserPermissions,
   hashInviteVerificationCode,
+  sanitizeFirestorePayload,
 } from '../utils/workflow';
 
 export const SEEDED_DEMO_ENVELOPE_IDS = [
@@ -112,11 +113,7 @@ function tsToIso(val: unknown): string {
 }
 
 function stripUndefined<T extends Record<string, unknown>>(obj: T): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(obj)) {
-    if (v !== undefined) out[k] = v;
-  }
-  return out;
+  return sanitizeFirestorePayload(obj);
 }
 
 /**
@@ -466,7 +463,7 @@ export async function saveEnvelopeCloud(
     returnReason: envelope.returnReason,
     createdByUid: envelope.createdByUid,
     createdBy: envelope.createdBy,
-    ...(isNew || envelope.pages.length > 0 ? { pageCount: Math.max(1, envelope.pages.length) } : {}),
+    ...(isNew || syncPages ? { pageCount: Math.max(1, envelope.pages.length) } : {}),
     departmentIds,
     participantUids,
     signers: envelope.signers,
@@ -501,18 +498,23 @@ export async function saveEnvelopeCloud(
     }
 
     // Sync public zero-PII verification record
-    const verRecord = buildVerificationRecord(envelope, ORG_NAME);
-    const verRef = doc(db, 'verifications', verRecord.verificationCode);
-    await setDoc(
-      verRef,
-      stripUndefined({
-        ...verRecord,
-        updatedAt: serverTimestamp(),
-      })
-    );
+    await syncVerificationRecordCloud(envelope);
   } catch (err) {
     handleFirestoreError(err, isNew ? OperationType.CREATE : OperationType.UPDATE, `envelopes/${envelope.id}`);
   }
+}
+
+export async function syncVerificationRecordCloud(envelope: Envelope): Promise<void> {
+  const verRecord = buildVerificationRecord(envelope, ORG_NAME);
+  if (!verRecord.verificationCode) return;
+  const verRef = doc(db, 'verifications', verRecord.verificationCode);
+  await setDoc(
+    verRef,
+    stripUndefined({
+      ...verRecord,
+      updatedAt: serverTimestamp(),
+    })
+  );
 }
 
 export async function syncEnvelopeAccessIndexCloud(

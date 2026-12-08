@@ -41,10 +41,10 @@ import {
   buildTabularDefaultFields,
   buildTemplatePage,
   buildVerificationRecord,
+  buildWorkflowSignersAndFields,
   canDeleteMember,
   canUserManageMembers,
   canUserViewEnvelope,
-  clampFieldGeometry,
   computeEnvelopeAccessIndex,
   computeMissingEnvelopeAccessIndex,
   generateTemporaryPassword,
@@ -85,6 +85,7 @@ import {
   submitSignatureRequestCloud,
   subscribeOrgWorkspace,
   syncEnvelopeAccessIndexCloud,
+  syncVerificationRecordCloud,
   updateDelegationCloud,
   updateOwnPhoneCloud,
 } from './services/firestoreService';
@@ -511,17 +512,26 @@ export default function App() {
   };
 
   // Public QR Verification Route (accessible with or without login)
-  const localVerifyFallback = useMemo(() => {
+  const localVerifyEnvelope = useMemo(() => {
     if (!verifyCode) return null;
-    const match = envelopes.find((e) => e.verificationCode === verifyCode);
-    return match ? buildVerificationRecord(match) : null;
+    return envelopes.find((e) => e.verificationCode === verifyCode) || null;
   }, [verifyCode, envelopes]);
+
+  const localVerifyFallback = useMemo(
+    () => (localVerifyEnvelope ? buildVerificationRecord(localVerifyEnvelope) : null),
+    [localVerifyEnvelope]
+  );
 
   if (verifyCode) {
     return (
       <QrVerifyView
         code={verifyCode}
         localFallbackRecord={localVerifyFallback}
+        onSyncStaleRecord={
+          authMode === 'firebase' && localVerifyEnvelope
+            ? () => syncVerificationRecordCloud(localVerifyEnvelope)
+            : undefined
+        }
         onExitVerify={() => {
           setVerifyCode(null);
           const url = new URL(window.location.href);
@@ -610,76 +620,12 @@ export default function App() {
 
     if (chosenWf) {
       enforceSequence = chosenWf.enforceSequence;
-      const signerSteps = chosenWf.steps.filter((s) => s.role === 'signer');
-      chosenWf.steps.forEach((step, idx) => {
-        const mem = directory.find((m) => m.memberId === step.memberId);
-        const sid = `sig-${Date.now()}-${idx}`;
-        signers.push({
-          id: sid,
-          memberId: step.memberId,
-          isExternal: false,
-          name: mem?.name || step.name,
-          roleTitle: mem?.roleTitle || step.roleTitle,
-          department: mem?.departmentName || step.departmentName,
-          phone: mem?.phone || '+966500000000',
-          role: step.role,
-          order: step.order,
-          color: getSignerColor(idx),
-          status: 'waiting',
-        });
-        if (step.role === 'signer' && !tabularPlacements) {
-          const sIdx = signerSteps.findIndex((ss) => ss === step);
-          const cols = Math.max(1, signerSteps.length);
-          const colW = Math.min(24, Math.floor(84 / cols));
-          const xPos = Math.max(6, 92 - (sIdx + 1) * (colW + 3));
-          fields.push(
-            clampFieldGeometry({
-              id: `fld-${Date.now()}-s-${idx}`,
-              signerId: sid,
-              type: 'signature',
-              page: 1,
-              x: xPos,
-              y: 70,
-              width: colW,
-              height: 9,
-              label: `توقيع ${mem?.name || step.name}`,
-              required: true,
-            })
-          );
-          if (step.includeStamp) {
-            fields.push(
-              clampFieldGeometry({
-                id: `fld-${Date.now()}-st-${idx}`,
-                signerId: sid,
-                type: 'stamp',
-                page: 1,
-                x: xPos,
-                y: 80,
-                width: Math.min(18, colW),
-                height: 8,
-                label: `ختم ${mem?.departmentName || step.departmentName}`,
-                required: true,
-              })
-            );
-          }
-          if (step.includeDate) {
-            fields.push(
-              clampFieldGeometry({
-                id: `fld-${Date.now()}-dt-${idx}`,
-                signerId: sid,
-                type: 'date',
-                page: 1,
-                x: xPos,
-                y: step.includeStamp ? 89 : 80,
-                width: Math.min(16, colW),
-                height: 4.5,
-                label: 'تاريخ التوقيع',
-                required: true,
-              })
-            );
-          }
-        }
+      const built = buildWorkflowSignersAndFields(chosenWf, directory, {
+        idPrefix: `${Date.now()}`,
+        skipDefaultFields: Boolean(tabularPlacements),
       });
+      signers = built.signers;
+      fields = built.fields;
     } else {
       const m1 = directory[1] || directory[0];
       const m2 = directory[2] || directory[0];
@@ -851,13 +797,24 @@ export default function App() {
       setAuditEnvelope(enrichedUpdated);
     }
     if (authMode === 'firebase') {
-      await saveEnvelopeCloud(
-        enrichedUpdated,
-        false,
-        pagesChanged,
-        directory,
-        currentUser.departmentId
-      );
+      try {
+        await saveEnvelopeCloud(
+          enrichedUpdated,
+          false,
+          pagesChanged,
+          directory,
+          currentUser.departmentId
+        );
+      } catch (err) {
+        console.error('Failed to save envelope update to Firestore:', err);
+        if (prevEnv) {
+          setEnvelopes((prev) => prev.map((e) => (e.id === prevEnv.id ? prevEnv : e)));
+          if (auditEnvelope?.id === prevEnv.id) {
+            setAuditEnvelope(prevEnv);
+          }
+        }
+        showToast('تعذر حفظ تحديث المعاملة في السحابة. يرجى المحاولة مرة أخرى.');
+      }
     }
   };
 
@@ -1344,11 +1301,19 @@ export default function App() {
   };
 
   const handleSaveWorkflow = async (wf: ApprovalWorkflow, isNew: boolean) => {
-    if (authMode === 'firebase') {
-      await saveWorkflowCloud(wf, isNew);
-      return;
+    try {
+      if (authMode === 'firebase') {
+        await saveWorkflowCloud(wf, isNew);
+      } else {
+        setWorkflows((prev) =>
+          isNew ? [wf, ...prev] : prev.map((w) => (w.id === wf.id ? wf : w))
+        );
+      }
+      showToast(isNew ? `تم إنشاء مسار الاعتماد «${wf.name}».` : `تم حفظ تعديلات مسار «${wf.name}» بنجاح.`);
+    } catch (err) {
+      console.error('Failed to save workflow:', err);
+      showToast('تعذر حفظ مسار الاعتماد. يرجى المحاولة مرة أخرى.');
     }
-    setWorkflows((prev) => (isNew ? [wf, ...prev] : prev.map((w) => (w.id === wf.id ? wf : w))));
   };
 
   const handleDeleteWorkflow = async (wfId: string) => {

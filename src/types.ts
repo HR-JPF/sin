@@ -173,6 +173,14 @@ export interface SignatureChangeRequest {
   updatedAt: string;
 }
 
+export interface SignatureCaptionSettings {
+  enabled: boolean;
+  showName: boolean;
+  showRoleTitle?: boolean;
+  showDate: boolean;
+  showTime: boolean;
+}
+
 export interface ApprovalWorkflowStep {
   order: number;
   memberId: string;
@@ -182,6 +190,12 @@ export interface ApprovalWorkflowStep {
   role: SignerRole;
   includeStamp?: boolean;
   includeDate?: boolean;
+  defaultPage?: number;
+  defaultX?: number;
+  defaultY?: number;
+  defaultWidth?: number;
+  defaultHeight?: number;
+  captionSettings?: SignatureCaptionSettings;
 }
 
 export interface ApprovalWorkflow {
@@ -312,6 +326,7 @@ export interface SignatureField {
   appliedByName?: string;
   onBehalfOfName?: string;
   stampName?: string;
+  captionSettings?: SignatureCaptionSettings;
 }
 
 export interface DocumentNote {

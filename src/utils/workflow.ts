@@ -1,4 +1,6 @@
 import type {
+  ApprovalWorkflow,
+  ApprovalWorkflowStep,
   DirectoryMember,
   Envelope,
   EnvelopeVisibilityScope,
@@ -6,6 +8,7 @@ import type {
   MemberInvitation,
   OfficialStamp,
   ResizeHandle,
+  SignatureCaptionSettings,
   SignatureField,
   Signer,
   SlaState,
@@ -745,7 +748,7 @@ export function buildTemplatePage(
       title: interpolateTemplateText(template.title, mergedValues),
       refCode: template.refCode,
       companyName: template.companyName,
-      dateLabel: mergedValues['التاريخ'] || new Date().toLocaleDateString('ar-SA-u-nu-latn'),
+      dateLabel: mergedValues['التاريخ'] || formatGregorianDate(new Date()),
       paragraphs: template.sections.map((sec) => ({
         heading: sec.heading ? interpolateTemplateText(sec.heading, mergedValues) : undefined,
         body: interpolateTemplateText(sec.body, mergedValues),
@@ -778,27 +781,255 @@ export function computeEnvelopeProgress(envelope: Pick<Envelope, 'signers'>): {
 }
 
 /**
- * Formats ISO timestamps consistently in Arabic date + 24h time with seconds.
+ * Default caption configuration displayed underneath applied signatures/stamps.
+ */
+export const DEFAULT_SIGNATURE_CAPTION_SETTINGS: SignatureCaptionSettings = {
+  enabled: true,
+  showName: true,
+  showRoleTitle: false,
+  showDate: true,
+  showTime: true,
+};
+
+export function resolveSignatureCaptionSettings(
+  settings?: Partial<SignatureCaptionSettings>
+): SignatureCaptionSettings {
+  return {
+    enabled: settings?.enabled ?? DEFAULT_SIGNATURE_CAPTION_SETTINGS.enabled,
+    showName: settings?.showName ?? DEFAULT_SIGNATURE_CAPTION_SETTINGS.showName,
+    showRoleTitle: settings?.showRoleTitle ?? DEFAULT_SIGNATURE_CAPTION_SETTINGS.showRoleTitle,
+    showDate: settings?.showDate ?? DEFAULT_SIGNATURE_CAPTION_SETTINGS.showDate,
+    showTime: settings?.showTime ?? DEFAULT_SIGNATURE_CAPTION_SETTINGS.showTime,
+  };
+}
+
+/**
+ * Formats a Date or ISO string strictly in Gregorian numeric DD/MM/YYYY format (يوم/شهر/سنة ميلادي).
+ */
+export function formatGregorianDate(isoOrDate: string | Date): string {
+  try {
+    const d = isoOrDate instanceof Date ? isoOrDate : new Date(isoOrDate);
+    if (Number.isNaN(d.getTime())) return typeof isoOrDate === 'string' ? isoOrDate : '';
+    const dd = String(d.getDate()).padStart(2, '0');
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const yyyy = d.getFullYear();
+    return `${dd}/${mm}/${yyyy}`;
+  } catch {
+    return typeof isoOrDate === 'string' ? isoOrDate : '';
+  }
+}
+
+/**
+ * Formats a Date or ISO string in 24-hour HH:MM:SS format.
+ */
+export function formatTime24(isoOrDate: string | Date): string {
+  try {
+    const d = isoOrDate instanceof Date ? isoOrDate : new Date(isoOrDate);
+    if (Number.isNaN(d.getTime())) return '';
+    const hh = String(d.getHours()).padStart(2, '0');
+    const min = String(d.getMinutes()).padStart(2, '0');
+    const sec = String(d.getSeconds()).padStart(2, '0');
+    return `${hh}:${min}:${sec}`;
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Formats ISO timestamps consistently in Gregorian DD/MM/YYYY + 24h time with seconds.
  */
 export function formatArabicDateTime(iso: string): string {
   try {
     const d = new Date(iso);
     if (Number.isNaN(d.getTime())) return iso;
-    const datePart = d.toLocaleDateString('ar-SA-u-nu-latn', {
-      year: 'numeric',
-      month: 'short',
-      day: '2-digit',
-    });
-    const timePart = d.toLocaleTimeString('en-GB', {
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hour12: false,
-    });
-    return `${datePart} · ${timePart}`;
+    return `${formatGregorianDate(d)} · ${formatTime24(d)}`;
   } catch {
     return iso;
   }
+}
+
+/**
+ * Builds the customizable caption line displayed under a signature/stamp on both Canvas & PDF.
+ * Returns `null` when captions are hidden or all caption parts are unchecked.
+ */
+export function buildSignatureCaptionText(params: {
+  settings?: Partial<SignatureCaptionSettings>;
+  signerName?: string;
+  roleTitle?: string;
+  onBehalfOfName?: string;
+  signedAt?: string;
+}): string | null {
+  const cfg = resolveSignatureCaptionSettings(params.settings);
+  if (!cfg.enabled) return null;
+
+  const parts: string[] = [];
+  if (cfg.showName) {
+    const baseName = params.signerName?.trim() || '';
+    if (params.onBehalfOfName?.trim()) {
+      parts.push(
+        baseName
+          ? `${baseName} (بالتفويض عن ${params.onBehalfOfName.trim()})`
+          : `بالتفويض عن ${params.onBehalfOfName.trim()}`
+      );
+    } else if (baseName) {
+      parts.push(baseName);
+    }
+  }
+  if (cfg.showRoleTitle && params.roleTitle?.trim()) {
+    parts.push(params.roleTitle.trim());
+  }
+  if (cfg.showDate && params.signedAt) {
+    const datePart = formatGregorianDate(params.signedAt);
+    if (datePart) parts.push(datePart);
+  }
+  if (cfg.showTime && params.signedAt) {
+    const timePart = formatTime24(params.signedAt);
+    if (timePart) parts.push(timePart);
+  }
+
+  return parts.length > 0 ? parts.join(' · ') : null;
+}
+
+/**
+ * Re-indexes workflow steps so signers are numbered 1..N sequentially and CC steps have order 0.
+ */
+export function normalizeWorkflowSteps(steps: ApprovalWorkflowStep[]): ApprovalWorkflowStep[] {
+  let order = 1;
+  return steps.map((s) =>
+    s.role === 'signer'
+      ? { ...s, order: order++ }
+      : { ...s, order: 0, includeStamp: false, includeDate: false }
+  );
+}
+
+/**
+ * Moves a workflow step up or down in the list and re-normalizes signer numbering.
+ */
+export function moveWorkflowStep(
+  steps: ApprovalWorkflowStep[],
+  index: number,
+  direction: 'up' | 'down'
+): ApprovalWorkflowStep[] {
+  const target = direction === 'up' ? index - 1 : index + 1;
+  if (index < 0 || index >= steps.length || target < 0 || target >= steps.length) {
+    return steps;
+  }
+  const copy = [...steps];
+  const [moved] = copy.splice(index, 1);
+  copy.splice(target, 0, moved);
+  return normalizeWorkflowSteps(copy);
+}
+
+/**
+ * Generates Signers and SignatureFields when applying a reusable ApprovalWorkflow to an Envelope,
+ * honoring each step's custom placement coordinates and caption settings.
+ */
+export function buildWorkflowSignersAndFields(
+  workflow: Pick<ApprovalWorkflow, 'steps' | 'enforceSequence'>,
+  directory: DirectoryMember[],
+  options?: {
+    idPrefix?: string;
+    skipDefaultFields?: boolean;
+  }
+): { signers: Signer[]; fields: SignatureField[] } {
+  const prefix = options?.idPrefix || `wf-${Date.now()}`;
+  const signers: Signer[] = [];
+  const fields: SignatureField[] = [];
+  const signerSteps = workflow.steps.filter((s) => s.role === 'signer');
+
+  workflow.steps.forEach((step, idx) => {
+    const member = directory.find((m) => m.memberId === step.memberId || m.uid === step.memberId);
+    const sid = `sig-${prefix}-${idx}`;
+    const resolvedName = member?.name || step.name;
+    const resolvedDept = member?.departmentName || step.departmentName;
+
+    signers.push({
+      id: sid,
+      memberId: step.memberId,
+      isExternal: false,
+      name: resolvedName,
+      roleTitle: member?.roleTitle || step.roleTitle,
+      department: resolvedDept,
+      phone: member?.phone || '+966500000000',
+      role: step.role,
+      order: step.order,
+      color: getSignerColor(idx),
+      status: 'waiting',
+    });
+
+    if (step.role === 'signer' && !options?.skipDefaultFields) {
+      const sIdx = signerSteps.findIndex((ss) => ss === step);
+      const cols = Math.max(1, signerSteps.length);
+      const autoColW = Math.min(24, Math.floor(84 / cols));
+      const autoX = Math.max(6, 92 - (sIdx + 1) * (autoColW + 3));
+
+      const sigPage =
+        typeof step.defaultPage === 'number' && step.defaultPage >= 1
+          ? Math.round(step.defaultPage)
+          : 1;
+      const sigX = typeof step.defaultX === 'number' ? step.defaultX : autoX;
+      const sigY = typeof step.defaultY === 'number' ? step.defaultY : 70;
+      const sigW = typeof step.defaultWidth === 'number' ? step.defaultWidth : autoColW;
+      const sigH = typeof step.defaultHeight === 'number' ? step.defaultHeight : 9;
+
+      fields.push(
+        clampFieldGeometry({
+          id: `fld-${prefix}-sig-${idx}`,
+          signerId: sid,
+          type: 'signature',
+          page: sigPage,
+          x: sigX,
+          y: sigY,
+          width: sigW,
+          height: sigH,
+          label: `توقيع ${resolvedName}`,
+          required: true,
+          ...(step.captionSettings
+            ? { captionSettings: resolveSignatureCaptionSettings(step.captionSettings) }
+            : {}),
+        })
+      );
+
+      if (step.includeStamp) {
+        fields.push(
+          clampFieldGeometry({
+            id: `fld-${prefix}-st-${idx}`,
+            signerId: sid,
+            type: 'stamp',
+            page: sigPage,
+            x: sigX,
+            y: Math.min(90, sigY + sigH + 2),
+            width: Math.min(18, sigW),
+            height: 8,
+            label: `ختم ${resolvedDept}`,
+            required: true,
+            ...(step.captionSettings
+              ? { captionSettings: resolveSignatureCaptionSettings(step.captionSettings) }
+              : {}),
+          })
+        );
+      }
+
+      if (step.includeDate) {
+        fields.push(
+          clampFieldGeometry({
+            id: `fld-${prefix}-dt-${idx}`,
+            signerId: sid,
+            type: 'date',
+            page: sigPage,
+            x: sigX,
+            y: Math.min(94, sigY + sigH + (step.includeStamp ? 11 : 2)),
+            width: Math.min(16, sigW),
+            height: 4.5,
+            label: 'تاريخ التوقيع',
+            required: true,
+          })
+        );
+      }
+    }
+  });
+
+  return { signers, fields };
 }
 
 /**
@@ -1544,6 +1775,73 @@ export function canDeleteMember(
   if (member.memberId === user.uid) return false;
   if (member.uid && member.uid === user.uid) return false;
   return true;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function sanitizeValueDeep(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value
+      .filter((item) => item !== undefined)
+      .map((item) => sanitizeValueDeep(item));
+  }
+  if (isPlainRecord(value)) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (v !== undefined) {
+        out[k] = sanitizeValueDeep(v);
+      }
+    }
+    return out;
+  }
+  // Preserve primitives and non-plain objects (e.g., Firestore FieldValue/serverTimestamp/Timestamp/Date)
+  return value;
+}
+
+/**
+ * Recursively strips `undefined` values from plain objects and arrays before writing to Firestore,
+ * while preserving Firestore sentinel values (`serverTimestamp()`, `Timestamp`, `Date`, etc.).
+ */
+export function sanitizeFirestorePayload<T extends Record<string, unknown>>(
+  obj: T
+): Record<string, unknown> {
+  return sanitizeValueDeep(obj) as Record<string, unknown>;
+}
+
+/**
+ * Checks whether a cached/cloud public VerificationRecord is missing or out of date
+ * relative to the authoritative VerificationRecord derived from the live envelope.
+ */
+export function isVerificationRecordStale(
+  cloudRec: VerificationRecord | null | undefined,
+  expectedRec: VerificationRecord
+): boolean {
+  if (!cloudRec) return true;
+  if (cloudRec.status !== expectedRec.status) return true;
+  if ((cloudRec.completedAt || '') !== (expectedRec.completedAt || '')) return true;
+  if (cloudRec.title !== expectedRec.title) return true;
+  if (cloudRec.signersSummary.length !== expectedRec.signersSummary.length) return true;
+
+  for (let i = 0; i < expectedRec.signersSummary.length; i++) {
+    const exp = expectedRec.signersSummary[i];
+    const cur = cloudRec.signersSummary[i];
+    if (!cur) return true;
+    if (
+      cur.status !== exp.status ||
+      (cur.signedAt || '') !== (exp.signedAt || '') ||
+      cur.name !== exp.name ||
+      cur.order !== exp.order
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 

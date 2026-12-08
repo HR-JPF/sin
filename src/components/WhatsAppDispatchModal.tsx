@@ -9,6 +9,7 @@ import {
   X,
 } from 'lucide-react';
 import type { Envelope, Signer, WhatsAppLog, WhatsAppServerStatus } from '../types';
+import { auth } from '../firebase';
 import { buildWhatsAppNotification, getEffectiveAppBaseUrl } from '../utils/workflow';
 
 interface WhatsAppDispatchModalProps {
@@ -132,9 +133,14 @@ export function WhatsAppDispatchModal({
     setSendingApi(true);
     setApiFeedback(null);
     try {
+      const idToken = await auth.currentUser?.getIdToken().catch(() => null);
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (idToken) {
+        headers.Authorization = `Bearer ${idToken}`;
+      }
       const response = await fetch('/api/whatsapp/send', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           envelopeId: envelope.id,
           envelopeTitle: envelope.title,
