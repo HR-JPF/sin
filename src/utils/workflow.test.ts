@@ -5,16 +5,21 @@ import {
   buildInitialTemplateVariables,
   buildMemberCredentialsWhatsApp,
   buildMemberInviteWhatsApp,
+  buildPdfExportFilename,
   buildShortInviteUrl,
   buildSignatureCaptionText,
+  buildSystemNotificationForTurn,
   buildTabularDefaultFields,
+  buildTemplatePage,
   buildVerificationRecord,
   buildWhatsAppNotification,
   buildWorkflowSignersAndFields,
   canDeleteEnvelope,
   canDeleteMember,
+  canDownloadEnvelopePdf,
   canSignerSignNow,
   canUserEditEnvelopeLayout,
+  canUserEditSignaturePlacements,
   canUserManageMembers,
   canUserPreviewAsAnySigner,
   canUserSignWithFixedSignature,
@@ -27,6 +32,7 @@ import {
   computeSlaStatus,
   extractPhoneLast4,
   extractTemplateVariables,
+  FINANCIAL_COMMITMENT_DEFAULT_PLACEMENTS,
   formatArabicDateTime,
   formatGregorianDate,
   generateActivationCode,
@@ -52,18 +58,22 @@ import {
   normalizePublicBaseUrl,
   normalizeWhatsAppPhone,
   normalizeWorkflowSteps,
+  parseGoogleSheetCsvToTemplate,
   reorderSignersById,
   resizeFieldFromHandle,
   resolveEffectiveSigner,
+  resolveFinancialCommitmentFieldRect,
+  resolveSignerRecipientUids,
   resolveTabularSignerName,
   resolveUserAssignedSigners,
   sanitizeFirestorePayload,
+  shouldShowPaperlessRequestView,
   syncSignerTurnStatuses,
   validateNewPassword,
   verifyInviteChallenge,
 } from './workflow.ts';
 import { DEFAULT_FINANCIAL_COMMITMENT_TEMPLATE } from '../data/seedData.ts';
-import type { DirectoryMember, Envelope, OfficialStamp, Signer } from '../types.ts';
+import type { DirectoryMember, Envelope, OfficialStamp, Signer, TemplateVariable } from '../types.ts';
 
 function makeSigner(overrides: Partial<Signer> & { id: string; name: string }): Signer {
   return {
@@ -1358,6 +1368,60 @@ test('role-preview switcher is restricted strictly to System Admin, and Prepare 
     canUserEditEnvelopeLayout({ status: 'in_progress', createdByUid: 'uid-admin' }, manager),
     false
   );
+
+  // Active placement editing («الموضع والحجم» / drag / resize / add signer):
+  // 1. Dispatched / approved envelopes ('in_progress' | 'completed' | 'rejected') — ONLY System Admin in prepare mode
+  assert.equal(
+    canUserEditSignaturePlacements({ status: 'in_progress', createdByUid: 'uid-omar' }, admin, 'prepare'),
+    true
+  );
+  assert.equal(
+    canUserEditSignaturePlacements({ status: 'completed', createdByUid: 'uid-omar' }, admin, 'prepare'),
+    true
+  );
+  assert.equal(
+    canUserEditSignaturePlacements({ status: 'in_progress', createdByUid: 'uid-omar' }, admin, 'sign'),
+    false
+  );
+  // Request creator CANNOT edit placements after envelope is dispatched/approved
+  assert.equal(
+    canUserEditSignaturePlacements({ status: 'in_progress', createdByUid: 'uid-omar' }, employeeOmar, 'prepare'),
+    false
+  );
+  assert.equal(
+    canUserEditSignaturePlacements({ status: 'completed', createdByUid: 'uid-omar' }, employeeOmar, 'prepare'),
+    false
+  );
+  assert.equal(
+    canUserEditSignaturePlacements({ status: 'rejected', createdByUid: 'uid-omar' }, employeeOmar, 'prepare'),
+    false
+  );
+  // 2. Draft / returned envelopes — ONLY System Admin or Request Creator in prepare mode
+  assert.equal(
+    canUserEditSignaturePlacements({ status: 'draft', createdByUid: 'uid-omar' }, employeeOmar, 'prepare'),
+    true
+  );
+  assert.equal(
+    canUserEditSignaturePlacements({ status: 'returned', createdByUid: 'uid-omar' }, employeeOmar, 'prepare'),
+    true
+  );
+  assert.equal(
+    canUserEditSignaturePlacements({ status: 'draft', createdByUid: 'uid-omar' }, employeeOmar, 'sign'),
+    false
+  );
+  // Non-creator signers / supervisors / managers NEVER edit placements even in draft
+  assert.equal(
+    canUserEditSignaturePlacements({ status: 'draft', createdByUid: 'uid-admin' }, employeeOmar, 'prepare'),
+    false
+  );
+  assert.equal(
+    canUserEditSignaturePlacements({ status: 'in_progress', createdByUid: 'uid-admin' }, supervisor, 'prepare'),
+    false
+  );
+  assert.equal(
+    canUserEditSignaturePlacements({ status: 'in_progress', createdByUid: 'uid-admin' }, manager, 'sign'),
+    false
+  );
 });
 
 test('resolveUserAssignedSigners locks non-admins (e.g., Omar) strictly to their own or delegated roles', () => {
@@ -1469,7 +1533,362 @@ test('resolveUserAssignedSigners locks non-admins (e.g., Omar) strictly to their
   assert.equal(viewerAssigned.primarySigner, null);
 });
 
+test('resolveSignerRecipientUids and buildSystemNotificationForTurn deliver automatic turn handoff notifications including active delegates', () => {
+  const dir: DirectoryMember[] = [
+    {
+      memberId: 'mem-abd',
+      uid: 'uid-abd',
+      orgId: 'afaq-corp',
+      name: 'عبدالرحمن',
+      roleTitle: 'مشرف',
+      departmentId: 'dept-ops',
+      departmentName: 'العمليات',
+      role: 'supervisor',
+      signatureStatus: 'approved',
+      phone: '+966501112233',
+      delegationActive: true,
+      delegateMemberId: 'mem-ali',
+      delegateName: 'علي',
+      delegationStart: '2026-12-01',
+      delegationEnd: '2026-12-10',
+      updatedAt: '2026-12-08T00:00:00.000Z',
+    },
+    {
+      memberId: 'mem-ali',
+      uid: 'uid-ali',
+      orgId: 'afaq-corp',
+      name: 'علي',
+      roleTitle: 'مدير',
+      departmentId: 'dept-fin',
+      departmentName: 'المالية',
+      role: 'manager',
+      signatureStatus: 'approved',
+      phone: '+966559998877',
+      updatedAt: '2026-12-08T00:00:00.000Z',
+    },
+  ];
 
+  const nextSigner = makeSigner({
+    id: 'sig-2',
+    memberId: 'mem-abd',
+    name: 'عبدالرحمن',
+    order: 2,
+    status: 'active',
+  });
 
+  // During active delegation: both signer and active delegate receive UIDs
+  const duringDelegation = resolveSignerRecipientUids(nextSigner, dir, '2026-12-08T09:00:00.000Z');
+  assert.deepEqual(
+    duringDelegation.map((r) => ({ uid: r.uid, isDelegate: r.isDelegate })),
+    [
+      { uid: 'uid-abd', isDelegate: false },
+      { uid: 'uid-ali', isDelegate: true },
+    ]
+  );
 
+  // After delegation expires: only primary signer receives notification
+  const afterDelegation = resolveSignerRecipientUids(nextSigner, dir, '2026-12-15T09:00:00.000Z');
+  assert.deepEqual(
+    afterDelegation.map((r) => r.uid),
+    ['uid-abd']
+  );
+
+  const envStub = {
+    id: 'env-7001',
+    referenceNumber: 'DOC-2026-7001',
+    title: 'طلب موافقة على التزام مالي',
+    verificationCode: 'WTHQ-7001TEST',
+  };
+
+  const turnNotif = buildSystemNotificationForTurn({
+    orgId: 'afaq-corp',
+    envelope: envStub,
+    recipientUid: 'uid-abd',
+    recipientName: 'عبدالرحمن',
+    kind: 'turn_ready',
+    actorName: 'عمر',
+    createdByUid: 'uid-omar',
+    signerOrder: 2,
+    isInitialDispatch: false,
+    idSuffix: 'test-1',
+    nowIso: '2026-12-08T10:00:00.000Z',
+  });
+
+  assert.equal(turnNotif.id, 'notif-test-1');
+  assert.equal(turnNotif.read, false);
+  assert.equal(turnNotif.recipientUid, 'uid-abd');
+  assert.ok(turnNotif.title.includes('DOC-2026-7001'));
+  assert.ok(turnNotif.body.includes('توجد لديك معاملة قابلة للتوقيع الآن'));
+  assert.ok(turnNotif.body.includes('عمر'));
+  assert.ok(turnNotif.body.includes('#2'));
+
+  const completedNotif = buildSystemNotificationForTurn({
+    orgId: 'afaq-corp',
+    envelope: envStub,
+    recipientUid: 'uid-creator',
+    recipientName: 'منشئ الطلب',
+    kind: 'envelope_completed',
+    actorName: 'علي',
+    createdByUid: 'uid-ali',
+    idSuffix: 'test-2',
+  });
+  assert.equal(completedNotif.kind, 'envelope_completed');
+  assert.ok(completedNotif.body.includes('WTHQ-7001TEST'));
+});
+
+test('parseGoogleSheetCsvToTemplate adapts the attached financial commitment Google Sheet CSV into editable, fixed (locked), and optional fields', () => {
+  const attachedCsv = [
+    ',,,,,,,,,,,,,,,,,,,,',
+    'نموذج طلب الموافقة على إلتزام مالي,,,,,,,,,,,,,,,,,,,,',
+    'بيانات الجهة ,,,,,,,,,,,,,,,,,,,,',
+    'الإدارة,,,,,,,,,,,,,,,,,,,,',
+    'نوع الإلتزام,,,مالى ,,,,,,,,,,,, ,,,,,',
+    'المبلغ,,,,,,,,,,,,,,,,,,,,',
+    'اسم الجهة,,,,,,,,,,,,,,,,,,,,',
+    'المبررات,,,,,,,,,,,,,,,,,,,,',
+    'مدير القسم,,,,,,,,,,,,,,,,,,,,',
+    'التوقيع,,,,,,,التاريخ,,,,,,,,,,,,,',
+    'المدير المالي ( الأداء المالى ) ,,,,,,,,,,,,,,,,,,,,-',
+    'توصيات,,, هل البند مدرجة بالموزانة التقديرية       نعم                        لا          ,,,,,,,,,,,,,,,,,',
+    'الإسم,,,سلمان رده المالكي,,,,,,,,,,,,,,,,,',
+    'التوقيع,,,,,,,التاريخ,,,,,,,,,,,,,',
+    ' الرئيس التنفيذي ,,,,,,,,,,,,,,,,,,,,',
+    'القرار,,,,,,,,,,,,,,,,,,,,',
+    'الإسم,,,د. عبدالله بن علي آل دربه,,,,,,,,,,,,,,,,,',
+    'التوقيع,,,,,,,التاريخ,,,,,,,,,,,,,',
+    'الأصل :       ,,الإدارة المالية,,,,,,,,,,,,,,,,,,',
+    'صورة :       ,,صاحب الطلب,,,,,,,,,,,,,,,,,,',
+  ].join('\r\n');
+
+  const tpl = parseGoogleSheetCsvToTemplate(attachedCsv, 'إلتزام مالي.csv');
+  assert.equal(tpl.title, 'نموذج طلب الموافقة على إلتزام مالي');
+  assert.equal(tpl.sourceType, 'custom');
+  assert.ok(tpl.variables.length >= 8 && tpl.variables.length <= 25);
+
+  // Editable creator fields
+  const deptField = tpl.variables.find((v) => v.label === 'الإدارة');
+  assert.equal(deptField?.inputType, 'department_select');
+  assert.equal(deptField?.locked, false);
+  assert.equal(deptField?.required, true);
+
+  const amountField = tpl.variables.find((v) => v.label === 'المبلغ');
+  assert.equal(amountField?.inputType, 'number');
+  assert.equal(amountField?.locked, false);
+  assert.equal(amountField?.required, true);
+
+  // Fixed pre-filled fields (locked = true)
+  const typeField = tpl.variables.find((v) => v.label === 'نوع الإلتزام');
+  assert.equal(typeField?.locked, true);
+  assert.equal(typeField?.defaultValue, 'مالى');
+
+  const finMgrName = tpl.variables.find((v) => v.defaultValue === 'سلمان رده المالكي');
+  assert.equal(finMgrName?.locked, true);
+  assert.equal(finMgrName?.filledBy, 'signer_2');
+
+  const ceoName = tpl.variables.find((v) => v.defaultValue === 'د. عبدالله بن علي آل دربه');
+  assert.equal(ceoName?.locked, true);
+  assert.equal(ceoName?.filledBy, 'signer_3');
+
+  // Yes/No budget choice + optional recommendations textarea
+  const budgetYesNo = tpl.variables.find((v) => v.inputType === 'yes_no');
+  assert.ok(budgetYesNo);
+  assert.deepEqual(budgetYesNo?.options, ['نعم', 'لا']);
+  assert.equal(budgetYesNo?.filledBy, 'signer_2');
+  assert.equal(budgetYesNo?.required, true);
+
+  const recOptional = tpl.variables.find((v) => v.label === 'توصيات');
+  assert.equal(recOptional?.inputType, 'textarea');
+  assert.equal(recOptional?.required, false);
+  assert.equal(recOptional?.locked, false);
+
+  // CEO decision select field
+  const decisionField = tpl.variables.find((v) => v.label === 'القرار');
+  assert.equal(decisionField?.inputType, 'select');
+  assert.equal(decisionField?.filledBy, 'signer_3');
+
+  // Distribution footer captured
+  assert.ok(tpl.footerNote?.includes('الإدارة المالية'));
+  assert.ok(tpl.footerNote?.includes('صاحب الطلب'));
+});
+
+test('locked and optional template fields preserve fixed values and never block signer turn completion', () => {
+  const vars: TemplateVariable[] = [
+    {
+      key: 'fixed_type',
+      label: 'نوع الالتزام',
+      defaultValue: 'مالي',
+      inputType: 'text',
+      filledBy: 'signer_2',
+      required: true, // even if required was true, locked skips missing validation
+      locked: true,
+    },
+    {
+      key: 'optional_note',
+      label: 'ملاحظات إضافية',
+      defaultValue: '',
+      inputType: 'textarea',
+      filledBy: 'signer_2',
+      required: false,
+      locked: false,
+    },
+    {
+      key: 'budget_check',
+      label: 'مدرج بالميزانية',
+      defaultValue: '',
+      inputType: 'yes_no',
+      options: ['نعم', 'لا'],
+      filledBy: 'signer_2',
+      required: true,
+      locked: false,
+    },
+  ];
+
+  // Missing only the required editable field (`budget_check`), NOT the locked or optional fields
+  const checkBefore = getSignerFormFieldCompletion(vars, {}, 2);
+  assert.equal(checkBefore.totalRequiredFormFields, 1);
+  assert.equal(checkBefore.missingRequiredFormFields.length, 1);
+  assert.equal(checkBefore.missingRequiredFormFields[0].key, 'budget_check');
+
+  // Once budget_check is filled, completion passes even with optional_note left empty
+  const checkAfter = getSignerFormFieldCompletion(vars, { budget_check: 'نعم' }, 2);
+  assert.equal(checkAfter.allRequiredFormFieldsCompleted, true);
+
+  // buildInitialTemplateVariables & buildTemplatePage always preserve locked defaultValue
+  const tpl = {
+    ...DEFAULT_FINANCIAL_COMMITMENT_TEMPLATE,
+    variables: vars,
+    sections: [{ heading: 'اختبار', body: 'النوع: {{fixed_type}} | الميزانية: {{budget_check}}' }],
+  };
+  const initVals = buildInitialTemplateVariables(tpl);
+  assert.equal(initVals.fixed_type, 'مالي');
+
+  const rendered = buildTemplatePage(tpl, { fixed_type: 'محاولة تغيير', budget_check: 'نعم' });
+  assert.ok(rendered.templateSnapshot.paragraphs[0].body.includes('مالي'));
+  assert.equal(rendered.templateSnapshot.paragraphs[0].body.includes('محاولة تغيير'), false);
+});
+
+test('Google Sheet CSV templates emit tabular layoutType (financial_commitment and sheet_grid) with structured tabularConfig', () => {
+  const finCsv = [
+    'نموذج طلب الموافقة على إلتزام مالي,,,',
+    'الإدارة,,,',
+    'نوع الإلتزام,مالى,,',
+    'المبلغ,,,',
+    'اسم الجهة,,,',
+    'المبررات,,,',
+    'المدير المالي,,,',
+    'الإسم,سلمان رده المالكي,,',
+    'الرئيس التنفيذي,,,',
+    'الإسم,د. عبدالله بن علي آل دربه,,',
+    'الأصل :,الإدارة المالية,,',
+    'صورة :,صاحب الطلب,,',
+  ].join('\n');
+
+  const finTpl = parseGoogleSheetCsvToTemplate(finCsv, 'التزام.csv');
+  assert.equal(finTpl.layoutType, 'tabular');
+  assert.equal(finTpl.tabularConfig?.formKind, 'financial_commitment');
+  assert.equal(finTpl.tabularConfig?.defaultSignersMeta[1]?.defaultName, 'سلمان رده المالكي');
+  assert.equal(finTpl.tabularConfig?.defaultSignersMeta[2]?.defaultName, 'د. عبدالله بن علي آل دربه');
+  assert.equal(finTpl.tabularConfig?.originalCopyLabel, 'الإدارة المالية');
+  assert.equal(finTpl.tabularConfig?.ccCopyLabel, 'صاحب الطلب');
+  assert.equal(finTpl.tabularConfig?.defaultFieldPlacements.length, 6);
+
+  const customCsv = [
+    'نموذج طلب عهدة مشروع,,,',
+    'بيانات المشروع,,,',
+    'اسم المشروع,,,',
+    'رمز المشروع,PRJ-2026,,',
+    'المبلغ المطلوب,,,',
+    'اعتماد مدير الإدارة,,,',
+    'التوقيع,,التاريخ,',
+  ].join('\n');
+
+  const customTpl = parseGoogleSheetCsvToTemplate(customCsv, 'عهدة.csv');
+  assert.equal(customTpl.layoutType, 'tabular');
+  assert.equal(customTpl.tabularConfig?.formKind, 'sheet_grid');
+  assert.ok((customTpl.tabularConfig?.defaultFieldPlacements.length ?? 0) >= 2);
+});
+
+test('paperless request view, completion-gated PDF download, and dual PDF filenames behave strictly as specified', () => {
+  const pendingSheetEnv = {
+    status: 'in_progress' as const,
+    referenceNumber: 'DOC-2026-9901',
+    title: 'طلب إلتزام مالي',
+    templateLayoutType: 'tabular' as const,
+  };
+  const completedSheetEnv = {
+    ...pendingSheetEnv,
+    status: 'completed' as const,
+  };
+  const regularDocEnv = {
+    status: 'in_progress' as const,
+    referenceNumber: 'DOC-2026-9902',
+    title: 'عقد خدمات',
+  };
+
+  // Paperless view shows during review/signing of incomplete tabular sheet ONLY
+  assert.equal(shouldShowPaperlessRequestView(pendingSheetEnv, 'sign', true), true);
+  assert.equal(shouldShowPaperlessRequestView(pendingSheetEnv, 'prepare', true), false);
+  assert.equal(shouldShowPaperlessRequestView(completedSheetEnv, 'sign', true), false);
+  assert.equal(shouldShowPaperlessRequestView(regularDocEnv, 'sign', false), false);
+
+  // PDF download is locked for tabular sheets until status === 'completed'
+  const lockedGate = canDownloadEnvelopePdf(pendingSheetEnv, true);
+  assert.equal(lockedGate.allowed, false);
+  assert.ok(lockedGate.reason && lockedGate.reason.includes('اكتمال'));
+
+  const unlockedGate = canDownloadEnvelopePdf(completedSheetEnv, true);
+  assert.equal(unlockedGate.allowed, true);
+
+  const regularGate = canDownloadEnvelopePdf(regularDocEnv, false);
+  assert.equal(regularGate.allowed, true);
+
+  // Dual PDF export filenames are distinct and carry the reference number
+  const cleanName = buildPdfExportFilename(completedSheetEnv, 'clean_signed');
+  const fullName = buildPdfExportFilename(completedSheetEnv, 'full_with_report');
+  assert.ok(cleanName.startsWith('DOC-2026-9901-'));
+  assert.ok(fullName.startsWith('DOC-2026-9901-'));
+  assert.ok(cleanName.endsWith('.pdf'));
+  assert.ok(fullName.endsWith('.pdf'));
+  assert.notEqual(cleanName, fullName);
+});
+
+test('Tarmeem Financial Commitment 4-column placements and legacy coordinate remapping align accurately', () => {
+  assert.equal(FINANCIAL_COMMITMENT_DEFAULT_PLACEMENTS.length, 6);
+
+  // Legacy saved signer #2 signature (x=53, y=62.3) transparently remaps to new 4-column box (x=52.2, y=57.1)
+  const remappedSig = resolveFinancialCommitmentFieldRect(
+    { x: 53, y: 62.3, width: 31, height: 6.3, type: 'signature' },
+    true
+  );
+  assert.equal(remappedSig.x, 52.2);
+  assert.equal(remappedSig.y, 57.1);
+  assert.equal(remappedSig.width, 21.3);
+  assert.equal(remappedSig.height, 3.9);
+
+  // Legacy saved signer #3 date (x=11, y=82.6) remaps to new leftmost date cell (x=7.6, y=76.0)
+  const remappedDate = resolveFinancialCommitmentFieldRect(
+    { x: 11, y: 82.6, width: 26, height: 4.7, type: 'date' },
+    true
+  );
+  assert.equal(remappedDate.x, 7.6);
+  assert.equal(remappedDate.y, 76.0);
+
+  // Custom manually positioned field by Admin is NEVER overwritten
+  const customField = resolveFinancialCommitmentFieldRect(
+    { x: 25, y: 50, width: 20, height: 5, type: 'signature' },
+    true
+  );
+  assert.deepEqual(customField, { x: 25, y: 50, width: 20, height: 5 });
+
+  // Newly generated tabular signature fields default captions to disabled (name & date live in dedicated cells)
+  const signers: Signer[] = [
+    makeSigner({ id: 's1', name: 'عمر', order: 1 }),
+    makeSigner({ id: 's2', name: 'سلمان رده المالكي', order: 2 }),
+    makeSigner({ id: 's3', name: 'د. عبدالله بن علي آل دربه', order: 3 }),
+  ];
+  const generated = buildTabularDefaultFields(FINANCIAL_COMMITMENT_DEFAULT_PLACEMENTS, signers, 'tarmeem');
+  const sigFields = generated.filter((f) => f.type === 'signature');
+  assert.equal(sigFields.length, 3);
+  assert.ok(sigFields.every((f) => f.captionSettings?.enabled === false));
+});
 

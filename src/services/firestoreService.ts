@@ -4,6 +4,7 @@ import {
   doc,
   getDoc,
   getDocs,
+  limit,
   onSnapshot,
   query,
   serverTimestamp,
@@ -35,6 +36,7 @@ import type {
   MemberInvitation,
   OfficialStamp,
   SignatureChangeRequest,
+  SystemNotification,
   UserProfile,
   VerificationRecord,
   WhatsAppLog,
@@ -1658,6 +1660,64 @@ export async function clearWhatsAppLogsCloud(logIds: string[]): Promise<void> {
   }
 }
 
+export async function createSystemNotificationCloud(
+  notification: SystemNotification,
+  creatorUid: string
+): Promise<void> {
+  try {
+    await setDoc(
+      doc(db, 'notifications', notification.id),
+      stripUndefined({
+        id: notification.id,
+        orgId: ORG_ID,
+        recipientUid: notification.recipientUid,
+        recipientName: notification.recipientName,
+        envelopeId: notification.envelopeId,
+        referenceNumber: notification.referenceNumber,
+        envelopeTitle: notification.envelopeTitle,
+        title: notification.title,
+        body: notification.body,
+        kind: notification.kind,
+        actorName: notification.actorName,
+        read: false,
+        createdByUid: creatorUid,
+        createdAt: serverTimestamp(),
+      })
+    );
+  } catch (err) {
+    console.warn(`createSystemNotificationCloud failed for ${notification.id}:`, err);
+  }
+}
+
+export async function markNotificationReadCloud(notificationId: string): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'notifications', notificationId), {
+      read: true,
+      readAt: new Date().toISOString(),
+    });
+  } catch (err) {
+    console.warn(`markNotificationReadCloud failed for ${notificationId}:`, err);
+  }
+}
+
+export async function markAllNotificationsReadCloud(notificationIds: string[]): Promise<void> {
+  const nowIso = new Date().toISOString();
+  for (const id of notificationIds) {
+    await updateDoc(doc(db, 'notifications', id), {
+      read: true,
+      readAt: nowIso,
+    }).catch(() => undefined);
+  }
+}
+
+export async function deleteNotificationCloud(notificationId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'notifications', notificationId));
+  } catch (err) {
+    console.warn(`deleteNotificationCloud failed for ${notificationId}:`, err);
+  }
+}
+
 /**
  * Subscribes to live Firestore collections for an authenticated user with strict RBAC scoping
  * (zero composite indexes needed; every query satisfies firestore.rules natively).
@@ -1674,6 +1734,7 @@ export function subscribeOrgWorkspace(
     onTemplates: (items: WordTemplate[]) => void;
     onEnvelopes: (items: Envelope[]) => void;
     onWhatsappLogs: (items: WhatsAppLog[]) => void;
+    onNotifications?: (items: SystemNotification[]) => void;
     onAdminInviteMeta?: (items: MemberAdminInviteMeta[]) => void;
   },
   options?: { isPasswordUser?: boolean }
@@ -2108,6 +2169,47 @@ export function subscribeOrgWorkspace(
       (err) => console.error('whatsappLogs listener error:', err)
     )
   );
+
+  // Scoped In-App System Notifications for the currently signed-in user (no composite index needed)
+  if (callbacks.onNotifications) {
+    unsubs.push(
+      onSnapshot(
+        query(
+          collection(db, 'notifications'),
+          where('recipientUid', '==', currentUser.uid),
+          limit(50)
+        ),
+        (snap) => {
+          callbacks.onNotifications?.(
+            snap.docs
+              .map((docSnap) => {
+                const d = docSnap.data();
+                return {
+                  id: d.id,
+                  orgId: d.orgId,
+                  recipientUid: d.recipientUid,
+                  recipientName: d.recipientName,
+                  envelopeId: d.envelopeId,
+                  referenceNumber: d.referenceNumber,
+                  envelopeTitle: d.envelopeTitle,
+                  title: d.title,
+                  body: d.body,
+                  kind: d.kind,
+                  actorName: d.actorName,
+                  read: Boolean(d.read),
+                  readAt: d.readAt,
+                  createdByUid: d.createdByUid,
+                  createdAt: tsToIso(d.createdAt),
+                } as SystemNotification;
+              })
+              .filter((item) => item.orgId === ORG_ID)
+              .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+          );
+        },
+        (err) => console.error('notifications listener error:', err)
+      )
+    );
+  }
 
   return () => {
     for (const u of unsubs) u();

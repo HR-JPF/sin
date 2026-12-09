@@ -9,6 +9,7 @@ import type {
   WhatsAppLog,
   WordTemplate,
 } from '../types';
+import { FINANCIAL_COMMITMENT_DEFAULT_PLACEMENTS } from '../utils/workflow';
 
 export const ORG_ID = 'afaq-corp';
 
@@ -520,15 +521,15 @@ export const DEFAULT_FINANCIAL_COMMITMENT_TEMPLATE: WordTemplate = {
   description:
     'قالب جدولي رسمي مطابق لنموذج الشيت المعتمد يجمع بين الكتابة الحرة والاختيارات (الإدارة، نوع الالتزام، الموازنة التقديرية نعم/لا، قرار الرئيس التنفيذي) ومرتبط بمسار اعتماد من 3 مراحل.',
   refCode: 'FRM-FIN-019',
-  companyName: 'شركة آفاق الأعمال المتقدمة المحدودة',
-  updatedAt: '2026-12-01T08:00:00.000Z',
+  companyName: 'ترميم للتنمية',
+  updatedAt: '2026-12-09T08:00:00.000Z',
   sourceType: 'builtin',
   layoutType: 'tabular',
   defaultWorkflowId: 'wf-financial-commitment',
   tabularConfig: {
     formKind: 'financial_commitment',
     originalCopyLabel: 'الإدارة المالية',
-    ccCopyLabel: 'صورة : صاحب الطلب',
+    ccCopyLabel: 'صاحب الطلب',
     defaultSignersMeta: [
       {
         order: 1,
@@ -538,7 +539,7 @@ export const DEFAULT_FINANCIAL_COMMITMENT_TEMPLATE: WordTemplate = {
       },
       {
         order: 2,
-        sectionTitle: 'المدير المالي (الأداء المالي)',
+        sectionTitle: 'المدير المالي ( الأداء المالى )',
         defaultName: 'سلمان رده المالكي',
         roleTitle: 'المدير المالي (الأداء المالي)',
       },
@@ -549,62 +550,7 @@ export const DEFAULT_FINANCIAL_COMMITMENT_TEMPLATE: WordTemplate = {
         roleTitle: 'الرئيس التنفيذي',
       },
     ],
-    defaultFieldPlacements: [
-      {
-        signerOrder: 1,
-        type: 'signature',
-        x: 53,
-        y: 41.2,
-        width: 31,
-        height: 6.6,
-        label: 'توقيع مدير القسم',
-      },
-      {
-        signerOrder: 1,
-        type: 'date',
-        x: 11,
-        y: 42.1,
-        width: 26,
-        height: 4.8,
-        label: 'تاريخ اعتماد مدير القسم',
-      },
-      {
-        signerOrder: 2,
-        type: 'signature',
-        x: 53,
-        y: 62.3,
-        width: 31,
-        height: 6.3,
-        label: 'توقيع المدير المالي',
-      },
-      {
-        signerOrder: 2,
-        type: 'date',
-        x: 11,
-        y: 63.1,
-        width: 26,
-        height: 4.7,
-        label: 'تاريخ اعتماد المدير المالي',
-      },
-      {
-        signerOrder: 3,
-        type: 'signature',
-        x: 53,
-        y: 81.8,
-        width: 31,
-        height: 6.3,
-        label: 'توقيع الرئيس التنفيذي',
-      },
-      {
-        signerOrder: 3,
-        type: 'date',
-        x: 11,
-        y: 82.6,
-        width: 26,
-        height: 4.7,
-        label: 'تاريخ اعتماد الرئيس التنفيذي',
-      },
-    ],
+    defaultFieldPlacements: FINANCIAL_COMMITMENT_DEFAULT_PLACEMENTS,
   },
   variables: [
     {

@@ -465,6 +465,34 @@ service cloud.firestore {
         data.timestamp is timestamp;
     }
 
+    function isValidNotification(data) {
+      return data.keys().hasAll([
+          'id', 'orgId', 'recipientUid', 'recipientName', 'envelopeId',
+          'referenceNumber', 'envelopeTitle', 'title', 'body', 'kind',
+          'actorName', 'read', 'createdByUid', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'orgId', 'recipientUid', 'recipientName', 'envelopeId',
+          'referenceNumber', 'envelopeTitle', 'title', 'body', 'kind',
+          'actorName', 'read', 'readAt', 'createdByUid', 'createdAt'
+        ]) &&
+        isValidId(data.id) &&
+        isOrgResource(data) &&
+        isValidId(data.recipientUid) &&
+        data.recipientName is string && data.recipientName.size() >= 1 && data.recipientName.size() <= 120 &&
+        isValidId(data.envelopeId) &&
+        data.referenceNumber is string && data.referenceNumber.size() >= 1 && data.referenceNumber.size() <= 64 &&
+        data.envelopeTitle is string && data.envelopeTitle.size() >= 1 && data.envelopeTitle.size() <= 240 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        data.body is string && data.body.size() >= 1 && data.body.size() <= 600 &&
+        data.kind in ['turn_ready', 'envelope_completed', 'envelope_returned', 'envelope_rejected'] &&
+        data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 120 &&
+        data.read is bool &&
+        (!('readAt' in data) || (data.readAt is string && data.readAt.size() <= 64)) &&
+        isValidId(data.createdByUid) &&
+        data.createdAt is timestamp;
+    }
+
     // ==================== COLLECTION RULES ====================
 
     // Connection test doc
@@ -847,6 +875,41 @@ service cloud.firestore {
         incoming().createdByUid == request.auth.uid &&
         incoming().timestamp == request.time;
       allow update, delete: if isValidId(logId) && isAdmin();
+    }
+
+    // In-App System Notifications (Scoped strictly to recipientUid + Admin)
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && isSignedIn() && isOrgResource(existing()) && (
+        existing().recipientUid == request.auth.uid || isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.recipientUid == request.auth.uid ||
+        (isAdmin() && isOrgResource(resource.data))
+      );
+      allow create: if isValidId(notificationId) && isSignedIn() &&
+        isValidNotification(incoming()) &&
+        incoming().id == notificationId &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().read == false &&
+        incoming().createdAt == request.time &&
+        exists(/databases/$(database)/documents/envelopes/$(incoming().envelopeId)) &&
+        canViewEnvelopeData(get(/databases/$(database)/documents/envelopes/$(incoming().envelopeId)).data);
+      allow update: if isValidId(notificationId) && isSignedIn() &&
+        isValidNotification(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().orgId == existing().orgId &&
+        incoming().recipientUid == existing().recipientUid &&
+        incoming().envelopeId == existing().envelopeId &&
+        incoming().createdByUid == existing().createdByUid &&
+        incoming().createdAt == existing().createdAt && (
+          isAdmin() || (
+            existing().recipientUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['read', 'readAt'])
+          )
+        );
+      allow delete: if isValidId(notificationId) && isSignedIn() && (
+        isAdmin() || existing().recipientUid == request.auth.uid
+      );
     }
   }
 }

@@ -16,7 +16,6 @@ import {
   ChevronUp,
   ClipboardList,
   Clock,
-  Download,
   Eye,
   FileUp,
   GitBranch,
@@ -50,6 +49,7 @@ import type {
   FieldType,
   NoteType,
   OfficialStamp,
+  PdfExportVariant,
   SignatureCaptionSettings,
   SignatureField,
   Signer,
@@ -63,8 +63,10 @@ import {
   buildTemplatePage,
   buildWorkflowSignersAndFields,
   canDeleteEnvelope,
+  canDownloadEnvelopePdf,
   canSignerSignNow,
   canUserEditEnvelopeLayout,
+  canUserEditSignaturePlacements,
   canUserPreviewAsAnySigner,
   canUserSignWithFixedSignature,
   canUserUseStamp,
@@ -82,6 +84,7 @@ import {
   resolveEffectiveSigner,
   resolveSignatureCaptionSettings,
   resolveUserAssignedSigners,
+  shouldShowPaperlessRequestView,
   syncSignerTurnStatuses,
 } from '../utils/workflow';
 import {
@@ -91,6 +94,8 @@ import {
 } from '../utils/documentRender';
 import { DocumentCanvas } from './DocumentCanvas';
 import { DynamicFormFieldInput } from './DynamicFormFieldInput';
+import { PdfDownloadMenu } from './PdfDownloadMenu';
+import { SheetRequestApprovalView } from './SheetRequestApprovalView';
 import { SignaturePadModal } from './SignaturePadModal';
 import { AuditTimelineList } from './AuditTimelineDrawer';
 
@@ -109,8 +114,20 @@ interface StudioViewProps {
   onUpdateEnvelope: (updated: Envelope) => void;
   onDeleteDraft: (envelope: Envelope) => void;
   onOpenWhatsApp: (envelope: Envelope, signerId?: string) => void;
+  onAutoNotifyNextTurn?: (
+    envelope: Envelope,
+    nextSigner: Signer,
+    actorName: string,
+    isInitialDispatch?: boolean
+  ) => void;
+  onNotifyEnvelopeEvent?: (
+    envelope: Envelope,
+    kind: 'envelope_completed' | 'envelope_returned' | 'envelope_rejected',
+    actorName: string,
+    reason?: string
+  ) => void;
   onOpenVerify: (verificationCode: string) => void;
-  onExportPdf: (envelope: Envelope) => void;
+  onExportPdf: (envelope: Envelope, variant: PdfExportVariant) => void;
   exportingPdf: boolean;
 }
 
@@ -135,6 +152,8 @@ export function StudioView({
   onUpdateEnvelope,
   onDeleteDraft,
   onOpenWhatsApp,
+  onAutoNotifyNextTurn,
+  onNotifyEnvelopeEvent,
   onOpenVerify,
   onExportPdf,
   exportingPdf,
@@ -145,6 +164,8 @@ export function StudioView({
   const [mode, setMode] = useState<'prepare' | 'sign'>(() =>
     canEditLayout ? initialMode : 'sign'
   );
+  const canEditPlacements = canUserEditSignaturePlacements(envelope, currentUser, mode);
+
   useEffect(() => {
     if (!canEditLayout && mode === 'prepare') {
       setMode('sign');
@@ -164,8 +185,8 @@ export function StudioView({
   const [selectedFieldId, setSelectedFieldId] = useState<string | null>(
     envelope.fields[0]?.id || null
   );
-  const [inspectorTab, setInspectorTab] = useState<'properties' | 'notes' | 'timeline'>(
-    'properties'
+  const [inspectorTab, setInspectorTab] = useState<'properties' | 'notes' | 'timeline'>(() =>
+    canEditLayout && initialMode === 'prepare' ? 'properties' : 'notes'
   );
 
   // Add signer panel: Directory vs External vs Ready Workflow
@@ -179,6 +200,16 @@ export function StudioView({
   const [newSignerRole, setNewSignerRole] = useState<SignerRole>('signer');
   const [draggedSignerId, setDraggedSignerId] = useState<string | null>(null);
   const [showWorkflowPicker, setShowWorkflowPicker] = useState(false);
+
+  useEffect(() => {
+    if (!canEditPlacements) {
+      if (inspectorTab === 'properties') {
+        setInspectorTab('notes');
+      }
+      setShowAddSigner(false);
+      setShowWorkflowPicker(false);
+    }
+  }, [canEditPlacements, inspectorTab]);
 
   // Notes composer state
   const [noteType, setNoteType] = useState<NoteType>('file_note');
@@ -200,6 +231,7 @@ export function StudioView({
       : userAssigned.primarySigner?.id || ''
   );
   const [padTargetField, setPadTargetField] = useState<SignatureField | null>(null);
+  const [sheetExternalSignModal, setSheetExternalSignModal] = useState(false);
   const [stampTargetField, setStampTargetField] = useState<SignatureField | null>(null);
   const [signingAlert, setSigningAlert] = useState<{
     message: string;
@@ -233,6 +265,9 @@ export function StudioView({
     currentPage?.templateSnapshot?.layoutType === 'tabular' ||
       linkedTemplate?.layoutType === 'tabular'
   );
+
+  const paperlessRequestMode = shouldShowPaperlessRequestView(envelope, mode, isTabularTemplate);
+  const pdfDownloadGate = canDownloadEnvelopePdf(envelope, isTabularTemplate);
 
   const activeTemplateVariablesDef = useMemo(
     () => linkedTemplate?.variables || currentPage?.templateSnapshot?.fieldDefinitions || [],
@@ -335,17 +370,20 @@ export function StudioView({
   };
 
   const handleToggleSequence = (enforce: boolean) => {
+    if (!canEditPlacements) return;
     const synced = syncSignerTurnStatuses(envelope.signers, enforce, envelope.status);
     mutateEnvelope({ enforceSequence: enforce, signers: synced });
   };
 
   const handleMoveSigner = (signerId: string, dir: 'up' | 'down') => {
+    if (!canEditPlacements) return;
     const moved = moveSignerInSequence(envelope.signers, signerId, dir);
     const synced = syncSignerTurnStatuses(moved, envelope.enforceSequence, envelope.status);
     mutateEnvelope({ signers: synced });
   };
 
   const handleDropSigner = (targetId: string) => {
+    if (!canEditPlacements) return;
     if (!draggedSignerId || draggedSignerId === targetId) return;
     const reordered = reorderSignersById(envelope.signers, draggedSignerId, targetId);
     const synced = syncSignerTurnStatuses(reordered, envelope.enforceSequence, envelope.status);
@@ -355,6 +393,7 @@ export function StudioView({
 
   const handleAddSigner = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canEditPlacements) return;
     let nextSigner: Signer;
 
     if (addSignerSource === 'directory') {
@@ -404,6 +443,7 @@ export function StudioView({
   };
 
   const handleApplyWorkflow = (wf: ApprovalWorkflow) => {
+    if (!canEditPlacements) return;
     const tabularPlacements =
       linkedTemplate?.tabularConfig?.defaultFieldPlacements ||
       currentPage?.templateSnapshot?.tabularConfig?.defaultFieldPlacements;
@@ -429,6 +469,7 @@ export function StudioView({
   };
 
   const handleDeleteSigner = (signerId: string) => {
+    if (!canEditPlacements) return;
     const remaining = envelope.signers.filter((s) => s.id !== signerId);
     const synced = syncSignerTurnStatuses(remaining, envelope.enforceSequence, envelope.status);
     const remainingFields = envelope.fields.filter((f) => f.signerId !== signerId);
@@ -439,6 +480,7 @@ export function StudioView({
   };
 
   const handleAddField = (type: FieldType) => {
+    if (!canEditPlacements) return;
     const targetSigner =
       envelope.signers.find((s) => s.id === selectedSignerId && s.role === 'signer') ||
       envelope.signers.find((s) => s.role === 'signer');
@@ -476,6 +518,7 @@ export function StudioView({
   };
 
   const handleUpdateField = (fieldId: string, patch: Partial<SignatureField>) => {
+    if (!canEditPlacements) return;
     const updatedFields = envelope.fields.map((f) =>
       f.id === fieldId ? clampFieldGeometry({ ...f, ...patch }) : f
     );
@@ -483,11 +526,13 @@ export function StudioView({
   };
 
   const handleDeleteField = (fieldId: string) => {
+    if (!canEditPlacements) return;
     mutateEnvelope({ fields: envelope.fields.filter((f) => f.id !== fieldId) });
     if (selectedFieldId === fieldId) setSelectedFieldId(null);
   };
 
   const handleReplaceDocumentFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!canEditPlacements) return;
     const file = e.target.files?.[0];
     if (!file) return;
     setReplacingFile(true);
@@ -513,6 +558,8 @@ export function StudioView({
   };
 
   const handleTemplateVariableChange = (key: string, val: string) => {
+    const varDef = activeTemplateVariablesDef.find((v) => v.key === key);
+    if (varDef?.locked) return;
     const nextVars = { ...(envelope.templateVariables || {}), [key]: val };
     if (isTabularTemplate || envelope.status === 'in_progress') {
       // Tabular sheets read live envelope.templateVariables directly without mutating pages subcollection
@@ -592,6 +639,7 @@ export function StudioView({
   };
 
   const handleDispatchOrResubmitEnvelope = () => {
+    if (!canEditLayout) return;
     const now = new Date().toISOString();
     const isResubmit = envelope.status === 'returned';
     const resetSigners = isResubmit
@@ -640,7 +688,11 @@ export function StudioView({
       if (canPreviewRoles || allowedSignerIdSet.has(firstSigner.id)) {
         setActingSignerId(firstSigner.id);
       }
-      onOpenWhatsApp(updated, firstSigner.id);
+      if (onAutoNotifyNextTurn) {
+        onAutoNotifyNextTurn(updated, firstSigner, currentUser.name, true);
+      } else {
+        onOpenWhatsApp(updated, firstSigner.id);
+      }
     }
     setMode('sign');
   };
@@ -735,23 +787,22 @@ export function StudioView({
     setPadTargetField(field);
   };
 
-  /**
-   * Explicit Turn Confirmation (Fixes the Multi-Field Signing Bug!):
-   * Only runs when the signer clicks "اعتماد التوقيع وإنهاء دوري" after completing ALL assigned fields.
-   */
-  const handleFinalizeSignerTurn = () => {
-    if (!actingSigner || !signPermission.allowed || !actingCompletion.canFinalizeTurn) return;
+  const commitSignerTurnFinalization = (
+    finalFields: SignatureField[],
+    fallbackSignatureUrl?: string
+  ) => {
+    if (!actingSigner || !signPermission.allowed) return;
     const now = new Date().toISOString();
     const eff = effectiveDelegation.effectiveMember;
     const isDelegated = Boolean(effectiveDelegation.isDelegated && eff);
 
-    const signerSigField = envelope.fields.find(
+    const signerSigField = finalFields.find(
       (f) => f.signerId === actingSigner.id && f.type === 'signature' && f.value
     );
 
     let nextSigners = envelope.signers.map((s) => {
       if (s.id !== actingSigner.id) return s;
-      const resolvedSigUrl = signerSigField?.value || s.signatureDataUrl;
+      const resolvedSigUrl = signerSigField?.value || fallbackSignatureUrl || s.signatureDataUrl;
       return {
         ...s,
         status: 'signed' as const,
@@ -798,13 +849,14 @@ export function StudioView({
         type: 'completed' as const,
         actorName: 'منصة وثّق',
         timestamp: now,
-        details: `اكتملت جميع التوقيعات وفق التسلسل المحدد وتم توثيق المستند برمز QR (${envelope.verificationCode}).`,
+        details: `اكتملت جميع التوقيعات وفق التسلسل المحدد وتم تجهيز ملف PDF الرسمي وتوثيقه برمز QR (${envelope.verificationCode}).`,
         channel: 'platform' as const,
       });
     }
 
     const updatedEnv: Envelope = {
       ...envelope,
+      fields: finalFields,
       status: nextStatus,
       signers: nextSigners,
       events: newEvents,
@@ -812,9 +864,99 @@ export function StudioView({
     };
 
     onUpdateEnvelope(updatedEnv);
-    if (nextUp && (canPreviewRoles || allowedSignerIdSet.has(nextUp.id))) {
-      setActingSignerId(nextUp.id);
+    if (nextUp) {
+      if (canPreviewRoles || allowedSignerIdSet.has(nextUp.id)) {
+        setActingSignerId(nextUp.id);
+      }
+      if (onAutoNotifyNextTurn) {
+        onAutoNotifyNextTurn(updatedEnv, nextUp, actorDisplay, false);
+      } else {
+        onOpenWhatsApp(updatedEnv, nextUp.id);
+      }
+    } else if (allSignersCompleted) {
+      onNotifyEnvelopeEvent?.(updatedEnv, 'envelope_completed', actorDisplay);
     }
+  };
+
+  /**
+   * Explicit Turn Confirmation:
+   * Only runs when the signer clicks "اعتماد التوقيع وإنهاء دوري" after completing ALL assigned fields.
+   */
+  const handleFinalizeSignerTurn = () => {
+    if (!actingSigner || !signPermission.allowed || !actingCompletion.canFinalizeTurn) return;
+    commitSignerTurnFinalization(envelope.fields);
+  };
+
+  /**
+   * Paperless 1-Click Sheet Approval:
+   * Validates required stage form fields + fixed approved signature (or opens signature pad for external signer),
+   * automatically stamps signature & Gregorian date into the official sheet boxes, and advances/completes the turn.
+   */
+  const handleQuickApproveSheetTurn = (externalSignatureUrl?: string) => {
+    if (!actingSigner || !signPermission.allowed) return;
+    setSigningAlert(null);
+
+    if (actingCompletion.missingFormFields.length > 0) {
+      setSigningAlert({
+        message: `يرجى استكمال الحقول الإلزامية قبل الاعتماد: ${actingCompletion.missingFormFields
+          .map((f) => f.label)
+          .join('، ')}.`,
+      });
+      return;
+    }
+
+    let sigUrl = externalSignatureUrl;
+    let appliedByName = effectiveDelegation.effectiveMember?.name || actingSigner.name;
+
+    if (actingSigner.isExternal) {
+      if (!sigUrl) {
+        setSheetExternalSignModal(true);
+        return;
+      }
+    } else {
+      const effMember = effectiveDelegation.effectiveMember;
+      const check = canUserSignWithFixedSignature(effMember);
+      if (!check.ready || !effMember?.approvedSignatureUrl) {
+        setSigningAlert({
+          message:
+            check.reason ||
+            'توقيعك الثابت غير معتمد بعد من مدير النظام. لا يمكن اعتماد الطلب قبل اعتماد التوقيع الثابت.',
+          showProfileLink: true,
+        });
+        return;
+      }
+      sigUrl = effMember.approvedSignatureUrl;
+      appliedByName = effMember.name;
+    }
+
+    const now = new Date().toISOString();
+    const todayStr = formatGregorianDate(new Date());
+    const onBehalf = effectiveDelegation.isDelegated ? actingSigner.name : undefined;
+
+    const stampedFields = envelope.fields.map((f) => {
+      if (f.signerId !== actingSigner.id) return f;
+      if (f.type === 'signature' && sigUrl) {
+        return {
+          ...f,
+          value: sigUrl,
+          signedAt: now,
+          appliedByName,
+          ...(onBehalf ? { onBehalfOfName: onBehalf } : {}),
+        };
+      }
+      if (f.type === 'date') {
+        return {
+          ...f,
+          value: todayStr,
+          signedAt: now,
+          appliedByName,
+          ...(onBehalf ? { onBehalfOfName: onBehalf } : {}),
+        };
+      }
+      return f;
+    });
+
+    commitSignerTurnFinalization(stampedFields, sigUrl);
   };
 
   /**
@@ -854,6 +996,12 @@ export function StudioView({
     };
 
     onUpdateEnvelope(updatedEnv);
+    onNotifyEnvelopeEvent?.(
+      updatedEnv,
+      isReject ? 'envelope_rejected' : 'envelope_returned',
+      actingSigner.name,
+      returnReasonText.trim()
+    );
     setReturnModalOpen(false);
     setReturnReasonText('');
   };
@@ -876,13 +1024,19 @@ export function StudioView({
           </button>
 
           <div className="min-w-0 flex-1">
-            <input
-              type="text"
-              aria-label="عنوان المعاملة"
-              value={envelope.title}
-              onChange={(e) => mutateEnvelope({ title: e.target.value })}
-              className="w-full max-w-[320px] text-xs sm:text-sm font-bold text-slate-900 bg-transparent border border-transparent hover:border-slate-200 focus:border-[#0F766E] focus:bg-white rounded px-1 py-0.5 focus:outline-none truncate"
-            />
+            {canEditPlacements ? (
+              <input
+                type="text"
+                aria-label="عنوان المعاملة"
+                value={envelope.title}
+                onChange={(e) => mutateEnvelope({ title: e.target.value })}
+                className="w-full max-w-[320px] text-xs sm:text-sm font-bold text-slate-900 bg-transparent border border-transparent hover:border-slate-200 focus:border-[#0F766E] focus:bg-white rounded px-1 py-0.5 focus:outline-none truncate"
+              />
+            ) : (
+              <h1 className="w-full max-w-[320px] text-xs sm:text-sm font-bold text-slate-900 px-1 py-0.5 truncate">
+                {envelope.title}
+              </h1>
+            )}
             <div className="flex items-center gap-1.5 px-1 text-[10px] sm:text-[11px] text-slate-500 truncate">
               <span className="font-mono tabular-nums">{envelope.referenceNumber}</span>
               {slaStatus.state !== 'none' && (
@@ -928,16 +1082,13 @@ export function StudioView({
             <span className="hidden md:inline">واتساب</span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => onExportPdf(envelope)}
-            disabled={exportingPdf}
-            aria-label="تصدير PDF"
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white p-1.5 lg:px-2.5 lg:py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer whitespace-nowrap"
-          >
-            <Download className="h-3.5 w-3.5" />
-            <span className="hidden md:inline">{exportingPdf ? 'تصدير...' : 'PDF'}</span>
-          </button>
+          <PdfDownloadMenu
+            locked={!pdfDownloadGate.allowed}
+            lockedReason={pdfDownloadGate.reason}
+            exporting={exportingPdf}
+            prominent={envelope.status === 'completed'}
+            onSelectVariant={(variant) => onExportPdf(envelope, variant)}
+          />
 
           {deletable && (
             <button
@@ -952,7 +1103,7 @@ export function StudioView({
             </button>
           )}
 
-          {(envelope.status === 'draft' || envelope.status === 'returned') && (
+          {canEditLayout && (envelope.status === 'draft' || envelope.status === 'returned') && (
             <button
               type="button"
               onClick={handleDispatchOrResubmitEnvelope}
@@ -1046,7 +1197,7 @@ export function StudioView({
               : 'border-transparent text-slate-600'
           }`}
         >
-          الخصائص ({envelope.notes.length})
+          {canEditPlacements ? `الخصائص (${envelope.notes.length})` : `الملاحظات (${envelope.notes.length})`}
         </button>
       </nav>
 
@@ -1059,13 +1210,15 @@ export function StudioView({
               <strong>تم إرجاع هذه المعاملة للتعديل:</strong> {envelope.returnReason || 'يرجى مراجعة المستند وإعادة الإرسال.'}
             </span>
           </div>
-          <button
-            type="button"
-            onClick={handleDispatchOrResubmitEnvelope}
-            className="rounded-md bg-orange-600 hover:bg-orange-700 text-white px-3 py-1 text-xs font-semibold cursor-pointer"
-          >
-            إعادة الإرسال بعد التعديل
-          </button>
+          {canEditLayout && (
+            <button
+              type="button"
+              onClick={handleDispatchOrResubmitEnvelope}
+              className="rounded-md bg-orange-600 hover:bg-orange-700 text-white px-3 py-1 text-xs font-semibold cursor-pointer"
+            >
+              إعادة الإرسال بعد التعديل
+            </button>
+          )}
         </div>
       )}
 
@@ -1089,37 +1242,46 @@ export function StudioView({
           {/* Sequential Signing Order Section */}
           <div className="p-4 border-b border-slate-200 space-y-3">
             <div className="flex items-center justify-between gap-2">
-              <h2 className="text-xs font-bold text-slate-900">1. ترتيب تسلسل التوقيعات</h2>
-              <div className="flex items-center gap-2">
-                {mode === 'prepare' && workflows.length > 0 && (
+              <h2 className="text-xs font-bold text-slate-900">
+                {canEditPlacements ? '1. ترتيب تسلسل التوقيعات' : 'تسلسل الموقّعين المعتمد'}
+              </h2>
+              {canEditPlacements ? (
+                <div className="flex items-center gap-2">
+                  {workflows.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowWorkflowPicker((v) => !v);
+                        setShowAddSigner(false);
+                      }}
+                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-600 hover:text-[#0F766E] cursor-pointer"
+                    >
+                      <GitBranch className="h-3.5 w-3.5" />
+                      <span>مسار جاهز</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
-                      setShowWorkflowPicker((v) => !v);
-                      setShowAddSigner(false);
+                      setShowAddSigner((v) => !v);
+                      setShowWorkflowPicker(false);
                     }}
-                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-600 hover:text-[#0F766E] cursor-pointer"
+                    className="inline-flex items-center gap-1 text-xs font-semibold text-[#0F766E] hover:underline cursor-pointer"
                   >
-                    <GitBranch className="h-3.5 w-3.5" />
-                    <span>مسار جاهز</span>
+                    <UserPlus className="h-3.5 w-3.5" />
+                    <span>إضافة طرف</span>
                   </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowAddSigner((v) => !v);
-                    setShowWorkflowPicker(false);
-                  }}
-                  className="inline-flex items-center gap-1 text-xs font-semibold text-[#0F766E] hover:underline cursor-pointer"
-                >
-                  <UserPlus className="h-3.5 w-3.5" />
-                  <span>إضافة طرف</span>
-                </button>
-              </div>
+                </div>
+              ) : (
+                <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-slate-500">
+                  <Lock className="h-3 w-3 shrink-0" />
+                  <span>مقفل</span>
+                </span>
+              )}
             </div>
 
             {/* Ready-made Departmental Workflow Picker */}
-            {showWorkflowPicker && (
+            {canEditPlacements && showWorkflowPicker && (
               <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2">
                 <div className="text-[11px] font-bold text-slate-800">
                   تطبيق مسار اعتماد جاهز للإدارة
@@ -1140,34 +1302,43 @@ export function StudioView({
               </div>
             )}
 
-            {/* Sequential vs Parallel Switch */}
-            <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-slate-100 text-[11px]">
-              <button
-                type="button"
-                onClick={() => handleToggleSequence(true)}
-                className={`rounded py-1 font-semibold transition-colors cursor-pointer ${
-                  envelope.enforceSequence
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600'
-                }`}
-              >
-                توقيع متسلسل (1←2)
-              </button>
-              <button
-                type="button"
-                onClick={() => handleToggleSequence(false)}
-                className={`rounded py-1 font-semibold transition-colors cursor-pointer ${
-                  !envelope.enforceSequence
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600'
-                }`}
-              >
-                توقيع متوازي
-              </button>
-            </div>
+            {/* Sequential vs Parallel Switch (editable only in Prepare mode by Admin/Creator) */}
+            {canEditPlacements ? (
+              <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-slate-100 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => handleToggleSequence(true)}
+                  className={`rounded py-1 font-semibold transition-colors cursor-pointer ${
+                    envelope.enforceSequence
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600'
+                  }`}
+                >
+                  توقيع متسلسل (1←2)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleToggleSequence(false)}
+                  className={`rounded py-1 font-semibold transition-colors cursor-pointer ${
+                    !envelope.enforceSequence
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600'
+                  }`}
+                >
+                  توقيع متوازي
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-[11px]">
+                <span className="text-slate-500">آلية التوقيع:</span>
+                <span className="font-semibold text-slate-800">
+                  {envelope.enforceSequence ? 'توقيع متسلسل (1←2)' : 'توقيع متوازي'}
+                </span>
+              </div>
+            )}
 
             {/* Add Signer Form: Directory (by Department) OR External Guest */}
-            {showAddSigner && (
+            {canEditPlacements && showAddSigner && (
               <form
                 onSubmit={handleAddSigner}
                 className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2.5"
@@ -1568,53 +1739,62 @@ export function StudioView({
             mobilePane === 'canvas' ? 'flex' : 'hidden'
           } lg:flex flex-1 flex-col min-w-0 min-h-0 bg-[#E9EEF4] overflow-hidden`}
         >
-          {/* Canvas Controls Toolbar */}
+          {/* Canvas / Request Controls Toolbar */}
           <div className="min-h-11 py-1.5 bg-white/95 border-b border-slate-200 px-3 sm:px-4 flex flex-wrap items-center justify-between gap-2 shrink-0">
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                disabled={currentPageNum <= 1}
-                onClick={() => setCurrentPageNum((p) => Math.max(1, p - 1))}
-                aria-label="الصفحة السابقة"
-                className="p-1 rounded border border-slate-200 text-slate-600 hover:bg-slate-50 disabled:opacity-35 cursor-pointer"
-              >
-                <ChevronRight className="h-4 w-4" />
-              </button>
-              <span className="text-[11px] sm:text-xs font-mono tabular-nums text-slate-700 whitespace-nowrap">
-                {currentPageNum} / {Math.max(1, envelope.pages.length)}
-              </span>
-              <button
-                type="button"
-                disabled={currentPageNum >= envelope.pages.length}
-                onClick={() => setCurrentPageNum((p) => Math.min(envelope.pages.length, p + 1))}
-                aria-label="الصفحة التالية"
-                className="p-1 rounded border border-slate-200 text-slate-600 hover:bg-slate-50 disabled:opacity-35 cursor-pointer"
-              >
-                <ChevronLeft className="h-4 w-4" />
-              </button>
-            </div>
+            {paperlessRequestMode ? (
+              <div className="flex items-center gap-2 text-xs font-semibold text-slate-700">
+                <ClipboardList className="h-4 w-4 text-[#0F766E] shrink-0" />
+                <span>عرض بيانات الطلب للاعتماد (ملف PDF يجهز بعد اكتمال التوقيعات)</span>
+              </div>
+            ) : (
+              <>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={currentPageNum <= 1}
+                    onClick={() => setCurrentPageNum((p) => Math.max(1, p - 1))}
+                    aria-label="الصفحة السابقة"
+                    className="p-1 rounded border border-slate-200 text-slate-600 hover:bg-slate-50 disabled:opacity-35 cursor-pointer"
+                  >
+                    <ChevronRight className="h-4 w-4" />
+                  </button>
+                  <span className="text-[11px] sm:text-xs font-mono tabular-nums text-slate-700 whitespace-nowrap">
+                    {currentPageNum} / {Math.max(1, envelope.pages.length)}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={currentPageNum >= envelope.pages.length}
+                    onClick={() => setCurrentPageNum((p) => Math.min(envelope.pages.length, p + 1))}
+                    aria-label="الصفحة التالية"
+                    className="p-1 rounded border border-slate-200 text-slate-600 hover:bg-slate-50 disabled:opacity-35 cursor-pointer"
+                  >
+                    <ChevronLeft className="h-4 w-4" />
+                  </button>
+                </div>
 
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                onClick={() => setZoom((z) => Math.max(0.38, Math.round((z - 0.08) * 100) / 100))}
-                aria-label="تصغير العرض"
-                className="p-1.5 rounded border border-slate-200 text-slate-600 hover:bg-slate-50 cursor-pointer"
-              >
-                <ZoomOut className="h-3.5 w-3.5" />
-              </button>
-              <span className="w-10 text-center font-mono text-[11px] sm:text-xs tabular-nums text-slate-700">
-                {Math.round(zoom * 100)}%
-              </span>
-              <button
-                type="button"
-                onClick={() => setZoom((z) => Math.min(1.4, Math.round((z + 0.08) * 100) / 100))}
-                aria-label="تكبير العرض"
-                className="p-1.5 rounded border border-slate-200 text-slate-600 hover:bg-slate-50 cursor-pointer"
-              >
-                <ZoomIn className="h-3.5 w-3.5" />
-              </button>
-            </div>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setZoom((z) => Math.max(0.38, Math.round((z - 0.08) * 100) / 100))}
+                    aria-label="تصغير العرض"
+                    className="p-1.5 rounded border border-slate-200 text-slate-600 hover:bg-slate-50 cursor-pointer"
+                  >
+                    <ZoomOut className="h-3.5 w-3.5" />
+                  </button>
+                  <span className="w-10 text-center font-mono text-[11px] sm:text-xs tabular-nums text-slate-700">
+                    {Math.round(zoom * 100)}%
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setZoom((z) => Math.min(1.4, Math.round((z + 0.08) * 100) / 100))}
+                    aria-label="تكبير العرض"
+                    className="p-1.5 rounded border border-slate-200 text-slate-600 hover:bg-slate-50 cursor-pointer"
+                  >
+                    <ZoomIn className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </>
+            )}
 
             {mode === 'prepare' ? (
               <label className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap">
@@ -1702,12 +1882,19 @@ export function StudioView({
           {mode === 'sign' && !actingSigner && (
             <div className="px-4 py-3 bg-white border-b border-slate-200 text-xs shrink-0">
               {envelope.status === 'completed' ? (
-                <div className="flex items-center gap-2 text-emerald-800 font-semibold">
-                  <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
-                  <span>
-                    اكتملت جميع التوقيعات على هذا المستند. يمكنك تصدير ملف PDF النهائي المختوم برمز
-                    QR.
-                  </span>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2 text-emerald-800 font-semibold">
+                    <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
+                    <span>
+                      اكتملت جميع التوقيعات على هذا المستند وأصبح جاهزاً للتحميل (نسخة التوقيعات فقط أو النسخة الكاملة مع التقرير).
+                    </span>
+                  </div>
+                  <PdfDownloadMenu
+                    prominent
+                    label="تحميل الملف الجاهز (PDF)"
+                    exporting={exportingPdf}
+                    onSelectVariant={(variant) => onExportPdf(envelope, variant)}
+                  />
                 </div>
               ) : (
                 <div className="flex items-center gap-2 text-slate-700 font-medium">
@@ -1722,15 +1909,22 @@ export function StudioView({
             </div>
           )}
 
-          {mode === 'sign' && actingSigner && (
+          {mode === 'sign' && actingSigner && (!paperlessRequestMode || envelope.status === 'completed' || !signPermission.allowed) && (
             <div className="px-4 py-3 bg-white border-b border-slate-200 space-y-2 text-xs shrink-0">
               {envelope.status === 'completed' ? (
-                <div className="flex items-center gap-2 text-emerald-800 font-semibold">
-                  <CheckCircle2 className="h-4 w-4 text-emerald-600" />
-                  <span>
-                    اكتملت جميع التوقيعات على هذا المستند. يمكنك تصدير ملف PDF النهائي المختوم برمز
-                    QR.
-                  </span>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2 text-emerald-800 font-semibold">
+                    <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
+                    <span>
+                      اكتملت جميع التوقيعات على هذا المستند وأصبح جاهزاً للتحميل (نسخة التوقيعات فقط أو النسخة الكاملة مع التقرير).
+                    </span>
+                  </div>
+                  <PdfDownloadMenu
+                    prominent
+                    label="تحميل الملف الجاهز (PDF)"
+                    exporting={exportingPdf}
+                    onSelectVariant={(variant) => onExportPdf(envelope, variant)}
+                  />
                 </div>
               ) : actingSigner.role === 'cc' ? (
                 <div className="flex items-center justify-between w-full gap-3">
@@ -1827,8 +2021,9 @@ export function StudioView({
             </div>
           )}
 
-          {/* Role-Aware Approver Form Panel in Sign Mode (e.g., Finance Budget Yes/No, CEO Decision) */}
+          {/* Role-Aware Approver Form Panel in Sign Mode (shown on canvas mode only; paperless sheet view embeds it directly) */}
           {mode === 'sign' &&
+            !paperlessRequestMode &&
             actingSigner &&
             actingSigner.role === 'signer' &&
             envelope.status !== 'completed' &&
@@ -1878,13 +2073,32 @@ export function StudioView({
               </div>
             )}
 
-          {/* Document Canvas Scroll Container */}
+          {/* Document Canvas OR Paperless Sheet Approval Container */}
           <div className="flex-1 overflow-auto min-h-0">
             {loadingPages ? (
               <div className="h-full min-h-[320px] flex flex-col items-center justify-center gap-2 p-6 text-center text-slate-600">
                 <div className="h-7 w-7 rounded-full border-2 border-[#0F766E] border-t-transparent animate-spin" />
                 <div className="text-xs font-semibold">جاري تحميل صفحات المستند من السحابة...</div>
               </div>
+            ) : paperlessRequestMode ? (
+              <SheetRequestApprovalView
+                envelope={envelope}
+                variablesDef={activeTemplateVariablesDef}
+                departments={departments}
+                actingSigner={actingSigner}
+                activeSignerFormFields={activeSignerFormFields}
+                signPermission={signPermission}
+                effectiveDelegation={effectiveDelegation}
+                missingRequiredFormFields={actingCompletion.missingFormFields}
+                signingAlert={signingAlert}
+                onChangeVariable={handleTemplateVariableChange}
+                onQuickApproveAndSign={() => handleQuickApproveSheetTurn()}
+                onOpenReturnOrReject={() => {
+                  setReturnAction('returned');
+                  setReturnModalOpen(true);
+                }}
+                onGoToProfile={onGoToProfile}
+              />
             ) : currentPage ? (
               <DocumentCanvas
                 page={currentPage}
@@ -1894,14 +2108,16 @@ export function StudioView({
                 signers={envelope.signers}
                 zoom={zoom}
                 mode={mode}
-                selectedFieldId={selectedFieldId}
+                canEdit={canEditPlacements}
+                selectedFieldId={canEditPlacements ? selectedFieldId : null}
                 activeSignerId={signPermission.allowed ? actingSigner?.id : null}
                 onSelectField={(id) => {
+                  if (!canEditPlacements) return;
                   setSelectedFieldId(id);
                   if (id) setInspectorTab('properties');
                 }}
                 onUpdateField={handleUpdateField}
-                onDeleteField={handleDeleteField}
+                onDeleteField={canEditPlacements ? handleDeleteField : undefined}
                 onClickFieldToSign={handleClickFieldInSignMode}
               />
             ) : (
@@ -1911,8 +2127,9 @@ export function StudioView({
             )}
           </div>
 
-          {/* Sticky Mobile Bottom Signing Action Bar (Always accessible on phones!) */}
+          {/* Sticky Mobile Bottom Signing Action Bar (Canvas mode only) */}
           {mode === 'sign' &&
+            !paperlessRequestMode &&
             actingSigner &&
             actingSigner.role === 'signer' &&
             envelope.status !== 'completed' &&
@@ -1952,18 +2169,24 @@ export function StudioView({
             mobilePane === 'inspector' ? 'flex flex-1' : 'hidden'
           } lg:flex lg:flex-none w-full lg:w-[310px] xl:w-[330px] bg-white lg:border-r border-slate-200 flex-col overflow-hidden shrink-0`}
         >
-          <div className="grid grid-cols-3 border-b border-slate-200 bg-slate-50/70 text-xs font-semibold">
-            <button
-              type="button"
-              onClick={() => setInspectorTab('properties')}
-              className={`py-3 border-b-2 transition-colors cursor-pointer ${
-                inspectorTab === 'properties'
-                  ? 'border-[#0F766E] text-[#0F766E] bg-white'
-                  : 'border-transparent text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              الموضع والحجم
-            </button>
+          <div
+            className={`grid ${
+              canEditPlacements ? 'grid-cols-3' : 'grid-cols-2'
+            } border-b border-slate-200 bg-slate-50/70 text-xs font-semibold`}
+          >
+            {canEditPlacements && (
+              <button
+                type="button"
+                onClick={() => setInspectorTab('properties')}
+                className={`py-3 border-b-2 transition-colors cursor-pointer ${
+                  inspectorTab === 'properties'
+                    ? 'border-[#0F766E] text-[#0F766E] bg-white'
+                    : 'border-transparent text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                الموضع والحجم
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setInspectorTab('notes')}
@@ -1989,8 +2212,9 @@ export function StudioView({
           </div>
 
           <div className="flex-1 overflow-y-auto p-4">
-            {/* TAB 1: Exact Position & Size Controls */}
-            {inspectorTab === 'properties' &&
+            {/* TAB 1: Exact Position & Size Controls (ONLY for Admin or Draft Creator in Prepare mode) */}
+            {canEditPlacements &&
+              inspectorTab === 'properties' &&
               (selectedField ? (
                 <div className="space-y-5">
                   <div className="flex items-center justify-between">
@@ -2441,12 +2665,20 @@ export function StudioView({
 
       {/* Signature / Text Pad Modal (Used for External Guest Signatures & Initials/Text Fields) */}
       <SignaturePadModal
-        isOpen={Boolean(padTargetField)}
+        isOpen={Boolean(padTargetField) || sheetExternalSignModal}
         signerName={actingSigner?.name || ''}
-        fieldLabel={padTargetField?.label || 'التوقيع الإلكتروني'}
+        fieldLabel={padTargetField?.label || 'التوقيع الإلكتروني لاعتماد الطلب'}
         fieldType={padTargetField?.type || 'signature'}
-        onClose={() => setPadTargetField(null)}
+        onClose={() => {
+          setPadTargetField(null);
+          setSheetExternalSignModal(false);
+        }}
         onConfirm={(val) => {
+          if (sheetExternalSignModal) {
+            setSheetExternalSignModal(false);
+            handleQuickApproveSheetTurn(val);
+            return;
+          }
           if (padTargetField) {
             applyFieldValue(padTargetField, val, {
               appliedByName: effectiveDelegation.effectiveMember?.name || actingSigner?.name,

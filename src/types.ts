@@ -260,7 +260,7 @@ export interface TabularFieldPlacement {
 }
 
 export interface TabularTemplateConfig {
-  formKind: 'financial_commitment';
+  formKind: 'financial_commitment' | 'sheet_grid';
   originalCopyLabel: string;
   ccCopyLabel: string;
   defaultSignersMeta: Array<{
@@ -271,6 +271,8 @@ export interface TabularTemplateConfig {
   }>;
   defaultFieldPlacements: TabularFieldPlacement[];
 }
+
+export type PdfExportVariant = 'clean_signed' | 'full_with_report' | 'both';
 
 export interface DocumentPage {
   pageNumber: number;
@@ -389,6 +391,7 @@ export interface TemplateVariable {
   options?: string[];
   filledBy?: TemplateFieldOwner;
   required?: boolean;
+  locked?: boolean;
   sectionId?: TabularSectionId;
   placeholder?: string;
   suffix?: string;
@@ -437,4 +440,28 @@ export interface WhatsAppServerStatus {
   cloudApiConfigured: boolean;
   webhookConfigured: boolean;
   whatsappWebAvailable: boolean;
+}
+
+export type SystemNotificationKind =
+  | 'turn_ready'
+  | 'envelope_completed'
+  | 'envelope_returned'
+  | 'envelope_rejected';
+
+export interface SystemNotification {
+  id: string;
+  orgId: string;
+  recipientUid: string;
+  recipientName: string;
+  envelopeId: string;
+  referenceNumber: string;
+  envelopeTitle: string;
+  title: string;
+  body: string;
+  kind: SystemNotificationKind;
+  actorName: string;
+  read: boolean;
+  readAt?: string;
+  createdByUid: string;
+  createdAt: string;
 }

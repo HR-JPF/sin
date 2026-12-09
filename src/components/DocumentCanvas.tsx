@@ -5,6 +5,7 @@ import {
   buildSignatureCaptionText,
   clampFieldGeometry,
   resizeFieldFromHandle,
+  resolveFinancialCommitmentFieldRect,
 } from '../utils/workflow';
 import { TabularSheetPreview } from './TabularSheetPreview';
 
@@ -16,6 +17,7 @@ interface DocumentCanvasProps {
   signers: Signer[];
   zoom: number; // 0.5 .. 1.5
   mode: 'prepare' | 'sign';
+  canEdit?: boolean;
   selectedFieldId: string | null;
   activeSignerId?: string | null;
   onSelectField: (fieldId: string | null) => void;
@@ -58,6 +60,7 @@ export function DocumentCanvas({
   signers,
   zoom,
   mode,
+  canEdit = true,
   selectedFieldId,
   activeSignerId,
   onSelectField,
@@ -65,6 +68,7 @@ export function DocumentCanvas({
   onDeleteField,
   onClickFieldToSign,
 }: DocumentCanvasProps) {
+  const editable = mode === 'prepare' && canEdit;
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [draggingState, setDraggingState] = useState<{
     fieldId: string;
@@ -80,7 +84,7 @@ export function DocumentCanvas({
   const scaledHeight = Math.round((page.height || 1123) * zoom);
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!draggingState || !containerRef.current) return;
+    if (!editable || !draggingState || !containerRef.current) return;
     const rect = containerRef.current.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) return;
 
@@ -216,6 +220,10 @@ export function DocumentCanvas({
 
         {/* Placed Interactive Signature / Stamp / Text Fields */}
         {pageFields.map((field) => {
+          const isFinancialCommitmentPage =
+            page.templateSnapshot?.layoutType === 'tabular' &&
+            page.templateSnapshot.tabularConfig?.formKind !== 'sheet_grid';
+          const rect = resolveFinancialCommitmentFieldRect(field, isFinancialCommitmentPage);
           const signer = signers.find((s) => s.id === field.signerId);
           const color = signer?.color || '#0F766E';
           const isSelected = mode === 'prepare' && selectedFieldId === field.id;
@@ -223,8 +231,8 @@ export function DocumentCanvas({
           const isForActiveSigner = mode === 'sign' && activeSignerId === field.signerId;
           const Icon = fieldIcon(field.type);
 
-          const pixelW = Math.round((field.width / 100) * (page.width || 794));
-          const pixelH = Math.round((field.height / 100) * (page.height || 1123));
+          const pixelW = Math.round((rect.width / 100) * (page.width || 794));
+          const pixelH = Math.round((rect.height / 100) * (page.height || 1123));
 
           return (
             <div
@@ -245,10 +253,10 @@ export function DocumentCanvas({
                 }
               }}
               style={{
-                left: `${field.x}%`,
-                top: `${field.y}%`,
-                width: `${field.width}%`,
-                height: `${field.height}%`,
+                left: `${rect.x}%`,
+                top: `${rect.y}%`,
+                width: `${rect.width}%`,
+                height: `${rect.height}%`,
                 borderColor: isSigned && mode === 'sign' ? 'transparent' : color,
                 backgroundColor: isSigned
                   ? mode === 'prepare'
@@ -257,7 +265,7 @@ export function DocumentCanvas({
                   : `${color}14`,
               }}
               onPointerDown={(e) => {
-                if (mode !== 'prepare') return;
+                if (!editable) return;
                 e.stopPropagation();
                 onSelectField(field.id);
                 (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
@@ -267,30 +275,30 @@ export function DocumentCanvas({
                   startClientX: e.clientX,
                   startClientY: e.clientY,
                   initial: {
-                    x: field.x,
-                    y: field.y,
-                    width: field.width,
-                    height: field.height,
+                    x: rect.x,
+                    y: rect.y,
+                    width: rect.width,
+                    height: rect.height,
                   },
                 });
               }}
               onClick={(e) => {
                 e.stopPropagation();
-                if (mode === 'prepare') {
+                if (editable) {
                   onSelectField(field.id);
                 } else if (mode === 'sign' && isForActiveSigner && onClickFieldToSign) {
                   onClickFieldToSign(field);
                 }
               }}
               className={`absolute rounded-md transition-shadow ${
-                mode === 'prepare'
+                editable
                   ? 'border-2 border-dashed cursor-move touch-none'
                   : isSigned
                   ? 'border border-transparent'
                   : isForActiveSigner
                   ? 'border-2 cursor-pointer ring-2 ring-[#0F766E]/35 hover:ring-[#0F766E]'
                   : 'border border-dashed opacity-65'
-              } ${isSelected ? 'ring-2 ring-slate-900 shadow-md z-20' : 'z-10'}`}
+              } ${isSelected && editable ? 'ring-2 ring-slate-900 shadow-md z-20' : 'z-10'}`}
             >
               {/* Top Sequence / Signer Label Bar in Prepare Mode or Unsigned Sign Mode */}
               {(mode === 'prepare' || !isSigned) && (
@@ -350,8 +358,12 @@ export function DocumentCanvas({
                 field.value.startsWith('data:image/') &&
                 field.signedAt &&
                 (() => {
+                  const effectiveCaptionSettings =
+                    isFinancialCommitmentPage && field.captionSettings === undefined
+                      ? { enabled: false, showName: false, showDate: false, showTime: false }
+                      : field.captionSettings;
                   const caption = buildSignatureCaptionText({
-                    settings: field.captionSettings,
+                    settings: effectiveCaptionSettings,
                     signerName: field.appliedByName || signer?.name,
                     roleTitle: signer?.roleTitle,
                     onBehalfOfName: field.onBehalfOfName,
@@ -380,7 +392,7 @@ export function DocumentCanvas({
               )}
 
               {/* Selected Size HUD & Quick Delete in Prepare Mode */}
-              {isSelected && mode === 'prepare' && (
+              {isSelected && editable && (
                 <>
                   <div className="absolute -bottom-6 left-0 flex items-center gap-1.5 rounded bg-slate-900 px-2 py-0.5 text-[10px] font-mono text-white tabular-nums whitespace-nowrap shadow-xs pointer-events-none">
                     <GripHorizontal className="h-3 w-3 text-slate-300" />

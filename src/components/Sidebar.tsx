@@ -1,4 +1,5 @@
 import {
+  Bell,
   FileText,
   FolderOpen,
   GitBranch,
@@ -17,6 +18,7 @@ import { getEffectiveUserPermissions, getRoleLabel } from '../utils/workflow';
 export type NavTab =
   | 'dashboard'
   | 'studio'
+  | 'notifications'
   | 'workflows'
   | 'templates'
   | 'whatsapp'
@@ -32,6 +34,7 @@ interface SidebarProps {
   onLogout: () => void;
   counts: {
     inProgress: number;
+    unreadNotifications: number;
     templates: number;
     whatsappLogs: number;
     workflows: number;
@@ -69,6 +72,13 @@ export function Sidebar({
       id: 'studio',
       label: 'استوديو التوقيع',
       icon: PenTool,
+    },
+    {
+      id: 'notifications',
+      label: 'إشعارات النظام',
+      icon: Bell,
+      count: counts.unreadNotifications,
+      highlightCount: counts.unreadNotifications > 0,
     },
     {
       id: 'workflows',

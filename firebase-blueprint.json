@@ -288,6 +288,29 @@
         "timestamp": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "orgId", "envelopeId", "envelopeTitle", "recipientName", "channel", "status", "createdByUid", "timestamp"]
+    },
+    "SystemNotification": {
+      "title": "SystemNotification",
+      "description": "Real-time in-app system notifications delivered automatically when a signer turn becomes active or an envelope completes/returns/rejects.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orgId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "recipientUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "recipientName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "envelopeId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "referenceNumber": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "envelopeTitle": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "body": { "type": "string", "minLength": 1, "maxLength": 600 },
+        "kind": { "type": "string", "enum": ["turn_ready", "envelope_completed", "envelope_returned", "envelope_rejected"] },
+        "actorName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "read": { "type": "boolean" },
+        "readAt": { "type": "string", "maxLength": 64 },
+        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "orgId", "recipientUid", "recipientName", "envelopeId", "referenceNumber", "envelopeTitle", "title", "body", "kind", "actorName", "read", "createdByUid", "createdAt"]
     }
   },
   "firestore": {
@@ -342,6 +365,10 @@
     "/memberInvitesAdmin/{memberId}": {
       "schema": { "$ref": "#/entities/MemberAdminInviteMeta" },
       "description": "Admin-only private invite metadata (phone, email, plaintext 4-char activation code)."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/SystemNotification" },
+      "description": "In-app system notifications scoped to recipientUid for automatic turn handoff alerts."
     }
   }
 }

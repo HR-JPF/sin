@@ -13,7 +13,7 @@ import {
   StickyNote,
   Trash2,
 } from 'lucide-react';
-import type { Envelope, EnvelopeStatus, UserProfile } from '../types';
+import type { Envelope, EnvelopeStatus, PdfExportVariant, UserProfile } from '../types';
 import {
   canDeleteEnvelope,
   canUserEditEnvelopeLayout,
@@ -25,6 +25,7 @@ import {
   getEnvelopeVisibilityLabel,
   normalizePersonName,
 } from '../utils/workflow';
+import { PdfDownloadMenu } from './PdfDownloadMenu';
 
 interface DashboardViewProps {
   envelopes: Envelope[];
@@ -39,6 +40,8 @@ interface DashboardViewProps {
   onDeleteDraft: (envelope: Envelope) => void;
   onBulkDeleteEnvelopes?: (envelopes: Envelope[]) => Promise<void> | void;
   onOpenVerify: (verificationCode: string) => void;
+  onExportPdf?: (envelope: Envelope, variant: PdfExportVariant) => void;
+  exportingPdf?: boolean;
 }
 
 function statusMeta(status: EnvelopeStatus): { label: string; colorClass: string } {
@@ -116,6 +119,8 @@ export function DashboardView({
   onDeleteDraft,
   onBulkDeleteEnvelopes,
   onOpenVerify,
+  onExportPdf,
+  exportingPdf = false,
 }: DashboardViewProps) {
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | EnvelopeStatus>('all');
@@ -493,6 +498,13 @@ export function DashboardView({
                         <PenTool className="h-3.5 w-3.5" />
                         <span>{env.status === 'completed' ? 'عرض المستند' : 'فتح وتوقيع'}</span>
                       </button>
+                      {env.status === 'completed' && onExportPdf && (
+                        <PdfDownloadMenu
+                          compact
+                          exporting={exportingPdf}
+                          onSelectVariant={(variant) => onExportPdf(env, variant)}
+                        />
+                      )}
                       {canEditLayout && (
                         <button
                           type="button"
@@ -742,6 +754,13 @@ export function DashboardView({
                               <Settings2 className="h-3.5 w-3.5" />
                               <span>إعداد</span>
                             </button>
+                          )}
+                          {env.status === 'completed' && onExportPdf && (
+                            <PdfDownloadMenu
+                              compact
+                              exporting={exportingPdf}
+                              onSelectVariant={(variant) => onExportPdf(env, variant)}
+                            />
                           )}
                           <button
                             type="button"

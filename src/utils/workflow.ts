@@ -12,7 +12,11 @@ import type {
   SignatureField,
   Signer,
   SlaState,
+  SystemNotification,
+  SystemNotificationKind,
   TabularFieldPlacement,
+  TemplateFieldInputType,
+  TemplateFieldOwner,
   TemplateVariable,
   UserProfile,
   UserRole,
@@ -275,7 +279,7 @@ export function getSignerFormFieldCompletion(
   allRequiredFormFieldsCompleted: boolean;
 } {
   const assignedFormFields = getTemplateFieldsForRole(variables, 'signer', signerOrder);
-  const requiredFields = assignedFormFields.filter((v) => Boolean(v.required));
+  const requiredFields = assignedFormFields.filter((v) => Boolean(v.required) && !v.locked);
   const missing = requiredFields.filter((v) => {
     const val = values?.[v.key];
     return !val || val.trim().length === 0;
@@ -671,7 +675,7 @@ export function buildInitialTemplateVariables(template: WordTemplate): Record<st
   const defaults: Record<string, string> = {};
   for (const v of template.variables) {
     const owner = v.filledBy || 'creator';
-    defaults[v.key] = owner === 'creator' || owner === 'any' ? v.defaultValue : '';
+    defaults[v.key] = v.locked || owner === 'creator' || owner === 'any' ? v.defaultValue : '';
   }
   return defaults;
 }
@@ -687,6 +691,62 @@ export function resolveTabularSignerName(
 ): string {
   const match = signers?.find((s) => s.role === 'signer' && s.order === order);
   return match?.name?.trim() ? match.name : fallbackName;
+}
+
+/**
+ * Official pixel-aligned signature & date field placements for the Tarmeem Financial Commitment
+ * tabular sheet (4-column RTL signature rows: التوقيع | [sig] | التاريخ | [date]).
+ */
+export const FINANCIAL_COMMITMENT_DEFAULT_PLACEMENTS: TabularFieldPlacement[] = [
+  { signerOrder: 1, type: 'signature', x: 52.2, y: 39.8, width: 21.3, height: 3.9, label: 'توقيع مدير القسم' },
+  { signerOrder: 1, type: 'date', x: 7.6, y: 40.0, width: 26.7, height: 3.6, label: 'تاريخ اعتماد مدير القسم' },
+  { signerOrder: 2, type: 'signature', x: 52.2, y: 57.1, width: 21.3, height: 3.9, label: 'توقيع المدير المالي' },
+  { signerOrder: 2, type: 'date', x: 7.6, y: 57.3, width: 26.7, height: 3.6, label: 'تاريخ اعتماد المدير المالي' },
+  { signerOrder: 3, type: 'signature', x: 52.2, y: 75.8, width: 21.3, height: 3.9, label: 'توقيع الرئيس التنفيذي' },
+  { signerOrder: 3, type: 'date', x: 7.6, y: 76.0, width: 26.7, height: 3.6, label: 'تاريخ اعتماد الرئيس التنفيذي' },
+];
+
+const LEGACY_FIN_COMMITMENT_PRESETS: Array<{
+  oldX: number;
+  oldY: number;
+  type: 'signature' | 'date';
+  signerOrder: 1 | 2 | 3;
+}> = [
+  { oldX: 53, oldY: 41.2, type: 'signature', signerOrder: 1 },
+  { oldX: 11, oldY: 42.1, type: 'date', signerOrder: 1 },
+  { oldX: 53, oldY: 62.3, type: 'signature', signerOrder: 2 },
+  { oldX: 11, oldY: 63.1, type: 'date', signerOrder: 2 },
+  { oldX: 53, oldY: 81.8, type: 'signature', signerOrder: 3 },
+  { oldX: 11, oldY: 82.6, type: 'date', signerOrder: 3 },
+];
+
+/**
+ * Transparently remaps legacy pre-redesign default coordinates on saved Financial Commitment
+ * envelopes into the exact official 4-column company form cells while preserving custom moves.
+ */
+export function resolveFinancialCommitmentFieldRect(
+  field: Pick<SignatureField, 'x' | 'y' | 'width' | 'height' | 'type'>,
+  isFinancialCommitment: boolean
+): { x: number; y: number; width: number; height: number } {
+  if (!isFinancialCommitment) {
+    return { x: field.x, y: field.y, width: field.width, height: field.height };
+  }
+  const matchedLegacy = LEGACY_FIN_COMMITMENT_PRESETS.find(
+    (p) =>
+      p.type === field.type &&
+      Math.abs(field.x - p.oldX) < 0.6 &&
+      Math.abs(field.y - p.oldY) < 0.6
+  );
+  if (!matchedLegacy) {
+    return { x: field.x, y: field.y, width: field.width, height: field.height };
+  }
+  const target = FINANCIAL_COMMITMENT_DEFAULT_PLACEMENTS.find(
+    (p) => p.signerOrder === matchedLegacy.signerOrder && p.type === matchedLegacy.type
+  );
+  if (!target) {
+    return { x: field.x, y: field.y, width: field.width, height: field.height };
+  }
+  return { x: target.x, y: target.y, width: target.width, height: target.height };
 }
 
 /**
@@ -713,6 +773,17 @@ export function buildTabularDefaultFields(
         height: p.height,
         label: p.type === 'signature' ? `توقيع ${signer.name}` : p.label,
         required: true,
+        ...(p.type === 'signature'
+          ? {
+              captionSettings: {
+                enabled: false,
+                showName: false,
+                showRoleTitle: false,
+                showDate: false,
+                showTime: false,
+              },
+            }
+          : {}),
       })
     );
   });
@@ -729,15 +800,22 @@ export function buildTemplatePage(
   const mergedValues: Record<string, string> = {};
   for (const v of template.variables) {
     const owner = v.filledBy || 'creator';
-    mergedValues[v.key] =
-      values[v.key] !== undefined
-        ? values[v.key]
-        : owner === 'creator' || owner === 'any'
-        ? v.defaultValue
-        : '';
+    if (v.locked) {
+      mergedValues[v.key] = v.defaultValue;
+    } else {
+      mergedValues[v.key] =
+        values[v.key] !== undefined
+          ? values[v.key]
+          : owner === 'creator' || owner === 'any'
+          ? v.defaultValue
+          : '';
+    }
   }
   for (const [k, val] of Object.entries(values)) {
-    mergedValues[k] = val;
+    const def = template.variables.find((v) => v.key === k);
+    if (!def?.locked) {
+      mergedValues[k] = val;
+    }
   }
 
   return {
@@ -1877,6 +1955,23 @@ export function canUserEditEnvelopeLayout(
 }
 
 /**
+ * Determines whether a user can actively modify signature/field placements, sizes, labels,
+ * captions, or signer sequence inside Studio:
+ * - Requires active Prepare mode (`mode === 'prepare'`).
+ * - Once an envelope is dispatched/approved (`in_progress`, `completed`, `rejected`),
+ *   ONLY System Admin (`role === 'admin'`) can modify placements; all other users can only approve/sign.
+ * - During `draft` or `returned`, only System Admin or the Request Creator (`منشئ الطلب`) can edit.
+ */
+export function canUserEditSignaturePlacements(
+  envelope: Pick<Envelope, 'status' | 'createdByUid'>,
+  user: Pick<UserProfile, 'uid' | 'role' | 'accountStatus'> | null | undefined,
+  mode: 'prepare' | 'sign'
+): boolean {
+  if (mode !== 'prepare') return false;
+  return canUserEditEnvelopeLayout(envelope, user);
+}
+
+/**
  * Resolves the exact signer/CC role(s) on an envelope that `currentUser` is authorized to act as:
  * 1. Direct identity match via `signer.memberId` / `directory` `uid`/`memberId`.
  * 2. Name fallback (when `signer.memberId` is missing) via normalized Arabic name.
@@ -1953,5 +2048,551 @@ export function resolveUserAssignedSigners(
   return { primarySigner, allowedSigners };
 }
 
+/**
+ * Resolves the real user UID(s) and contact details that should receive in-app and WhatsApp
+ * notifications for a given signer (includes active delegate when out-of-office delegation is enabled).
+ */
+export function resolveSignerRecipientUids(
+  signer: Signer,
+  directory: DirectoryMember[],
+  nowIso: string = new Date().toISOString()
+): Array<{ uid: string; name: string; phone?: string; isDelegate: boolean }> {
+  const recipients: Array<{ uid: string; name: string; phone?: string; isDelegate: boolean }> = [];
+  const seen = new Set<string>();
 
+  const primaryDir = findDirectoryMemberForSigner(signer, directory);
+  const primaryUid = primaryDir?.uid || (signer.memberId && !signer.memberId.startsWith('mem-') ? signer.memberId : primaryDir?.memberId || signer.memberId);
+  if (primaryUid && !seen.has(primaryUid)) {
+    seen.add(primaryUid);
+    recipients.push({
+      uid: primaryUid,
+      name: primaryDir?.name || signer.name,
+      phone: primaryDir?.phone || signer.phone,
+      isDelegate: false,
+    });
+  }
 
+  const delegation = resolveEffectiveSigner(signer, directory, nowIso);
+  if (delegation.isDelegated && delegation.effectiveMember) {
+    const eff = delegation.effectiveMember;
+    const delegateUid = eff.uid || eff.memberId;
+    if (delegateUid && !seen.has(delegateUid)) {
+      seen.add(delegateUid);
+      recipients.push({
+        uid: delegateUid,
+        name: eff.name,
+        phone: eff.phone,
+        isDelegate: true,
+      });
+    }
+  }
+
+  return recipients;
+}
+
+/**
+ * Builds a structured Arabic in-app SystemNotification payload for workflow transitions.
+ */
+export function buildSystemNotificationForTurn(params: {
+  orgId: string;
+  envelope: Pick<Envelope, 'id' | 'referenceNumber' | 'title' | 'verificationCode'>;
+  recipientUid: string;
+  recipientName: string;
+  kind: SystemNotificationKind;
+  actorName: string;
+  createdByUid: string;
+  signerOrder?: number;
+  isInitialDispatch?: boolean;
+  reason?: string;
+  idSuffix?: string;
+  nowIso?: string;
+}): SystemNotification {
+  const nowIso = params.nowIso || new Date().toISOString();
+  const suffix = params.idSuffix || `${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+  const id = `notif-${suffix}`.replace(/[^a-zA-Z0-9_-]/g, '');
+
+  let title = '';
+  let body = '';
+
+  switch (params.kind) {
+    case 'turn_ready':
+      title = `معاملة بانتظار توقيعك — ${params.envelope.referenceNumber}`;
+      body = params.isInitialDispatch
+        ? `توجد لديك معاملة قابلة للتوقيع الآن («${params.envelope.title}») أرسلها ${params.actorName}${
+            params.signerOrder ? ` · دورك في التسلسل: الطرف #${params.signerOrder}` : ''
+          }.`
+        : `توجد لديك معاملة قابلة للتوقيع الآن («${params.envelope.title}») بعد اعتماد ${params.actorName}${
+            params.signerOrder ? ` · دورك في التسلسل: الطرف #${params.signerOrder}` : ''
+          }.`;
+      break;
+    case 'envelope_completed':
+      title = `اكتمل توقيع المعاملة — ${params.envelope.referenceNumber}`;
+      body = `اكتملت جميع التوقيعات على «${params.envelope.title}» وتم توثيقها برمز QR (${params.envelope.verificationCode}).`;
+      break;
+    case 'envelope_returned':
+      title = `أُرجعت معاملة للتعديل — ${params.envelope.referenceNumber}`;
+      body = `أرجع ${params.actorName} معاملة «${params.envelope.title}» للتعديل.${
+        params.reason?.trim() ? ` السبب: ${params.reason.trim()}` : ''
+      }`;
+      break;
+    case 'envelope_rejected':
+      title = `تم رفض المعاملة — ${params.envelope.referenceNumber}`;
+      body = `رفض ${params.actorName} معاملة «${params.envelope.title}».${
+        params.reason?.trim() ? ` السبب: ${params.reason.trim()}` : ''
+      }`;
+      break;
+  }
+
+  return {
+    id: id.slice(0, 120),
+    orgId: params.orgId,
+    recipientUid: params.recipientUid,
+    recipientName: params.recipientName,
+    envelopeId: params.envelope.id,
+    referenceNumber: params.envelope.referenceNumber,
+    envelopeTitle: params.envelope.title,
+    title: title.slice(0, 200),
+    body: body.slice(0, 600),
+    kind: params.kind,
+    actorName: params.actorName.slice(0, 120),
+    read: false,
+    createdByUid: params.createdByUid,
+    createdAt: nowIso,
+  };
+}
+
+/**
+ * RFC-4180 CSV parser supporting quoted fields, embedded commas, BOM removal, and CRLF/LF.
+ */
+function parseCsvRows(csvText: string): string[][] {
+  const clean = csvText.replace(/^\uFEFF/, '');
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
+    const next = clean[i + 1];
+
+    if (inQuotes) {
+      if (ch === '"' && next === '"') {
+        cell += '"';
+        i++;
+      } else if (ch === '"') {
+        inQuotes = false;
+      } else {
+        cell += ch;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      row.push(cell);
+      cell = '';
+    } else if (ch === '\r' && next === '\n') {
+      row.push(cell);
+      rows.push(row);
+      row = [];
+      cell = '';
+      i++;
+    } else if (ch === '\n' || ch === '\r') {
+      row.push(cell);
+      rows.push(row);
+      row = [];
+      cell = '';
+    } else {
+      cell += ch;
+    }
+  }
+
+  if (cell.length > 0 || row.length > 0) {
+    row.push(cell);
+    rows.push(row);
+  }
+  return rows;
+}
+
+function makeSafeVariableKey(label: string, usedKeys: Set<string>): string {
+  const base = label
+    .trim()
+    .replace(/[:：؟?()（）/\\-]+/g, ' ')
+    .replace(/\s+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 42);
+  let candidate = base || 'حقل_نموذج';
+  let idx = 2;
+  while (usedKeys.has(candidate)) {
+    candidate = `${base || 'حقل'}_${idx++}`;
+  }
+  usedKeys.add(candidate);
+  return candidate;
+}
+
+function inferSheetFieldInputType(label: string): {
+  inputType: TemplateFieldInputType;
+  options?: string[];
+  required: boolean;
+  suffix?: string;
+} {
+  const norm = label.trim();
+  if (/^(الإدارة|الادارة|القسم)$/i.test(norm)) {
+    return { inputType: 'department_select', required: true };
+  }
+  if (/(مبلغ|القيمة|التكلفة|السعر|الرصيد|إجمالي|اجمالي)/i.test(norm)) {
+    return { inputType: 'number', required: true, suffix: 'ريال سعودي' };
+  }
+  if (/(القرار|الاعتماد)/i.test(norm)) {
+    return {
+      inputType: 'select',
+      options: ['موافق', 'موافق بشروط', 'غير موافق'],
+      required: true,
+    };
+  }
+  if (/(ملاحظات|توصيات|تفاصيل إضافية|مرفقات)/i.test(norm)) {
+    return { inputType: 'textarea', required: false };
+  }
+  if (/(مبررات|السبب|الوصف|البيان|موضوع)/i.test(norm)) {
+    return { inputType: 'textarea', required: true };
+  }
+  return { inputType: 'text', required: true };
+}
+
+/**
+ * Converts an exported Google Sheet / Excel `.csv` file into a structured `WordTemplate`
+ * with auto-classified editable, fixed (`locked`), required, and optional fields.
+ */
+export function parseGoogleSheetCsvToTemplate(
+  csvText: string,
+  fileName = 'نموذج-شيت.csv',
+  companyName = 'شركة آفاق الأعمال المتقدمة المحدودة'
+): WordTemplate {
+  const rawRows = parseCsvRows(csvText);
+  const nonEmptyRows = rawRows
+    .map((cells) =>
+      cells
+        .map((c) => c.trim())
+        .filter((c) => c.length > 0 && c !== '-' && c !== '—')
+    )
+    .filter((cells) => cells.length > 0);
+
+  const fallbackTitle = fileName.replace(/\.(csv|xlsx?|tsv)$/i, '').trim() || 'نموذج مستورد من Google Sheets';
+  let title = fallbackTitle;
+  let startIndex = 0;
+
+  if (nonEmptyRows.length > 0 && nonEmptyRows[0].length === 1 && nonEmptyRows[0][0].length >= 4) {
+    title = nonEmptyRows[0][0];
+    startIndex = 1;
+  }
+
+  const variables: TemplateVariable[] = [];
+  const usedKeys = new Set<string>();
+  const footerLines: string[] = [];
+  const sectionsAccumulator: Array<{ heading: string; lines: string[] }> = [];
+
+  let currentSectionTitle = 'بيانات النموذج';
+  let currentOwner: TemplateFieldOwner = 'creator';
+  let currentSectionBucket = { heading: currentSectionTitle, lines: [] as string[] };
+  let signerStageCounter = 0;
+
+  const flushSection = () => {
+    if (currentSectionBucket.lines.length > 0) {
+      sectionsAccumulator.push(currentSectionBucket);
+    }
+  };
+
+  const startNewSection = (heading: string, owner: TemplateFieldOwner) => {
+    flushSection();
+    currentSectionTitle = heading;
+    currentOwner = owner;
+    currentSectionBucket = { heading, lines: [] };
+  };
+
+  for (let i = startIndex; i < nonEmptyRows.length; i++) {
+    const cells = nonEmptyRows[i];
+    const first = cells[0].replace(/[:：]+$/, '').trim();
+    const rest = cells.slice(1).join(' ').replace(/\s+/g, ' ').trim();
+
+    // Footer distribution notes (e.g., الأصل : الإدارة المالية / صورة : صاحب الطلب)
+    if (/^(الأصل|الاصل|صورة|نسخة)(\s|$)/.test(first)) {
+      footerLines.push(rest ? `${first}: ${rest}` : first);
+      continue;
+    }
+
+    // Pure signature / date placeholder rows (handled as canvas signature boxes)
+    if (
+      cells.every((c) => /^(التوقيع|التاريخ|الختم|توقيع|تاريخ)$/.test(c.replace(/[:：]+$/, '').trim()))
+    ) {
+      continue;
+    }
+
+    // Detect stage / section headers
+    const isSectionHeader =
+      cells.length === 1 &&
+      /(بيانات الجهة|بيانات الطلب|بيانات الموظف|مدير القسم|مدير الإدارة|المدير المالي|الأداء المال|الرئيس التنفيذي|اعتماد|المراجعة المالية)/i.test(
+        first
+      );
+
+    if (isSectionHeader) {
+      let nextOwner: TemplateFieldOwner = currentOwner;
+      if (/(بيانات الجهة|بيانات الطلب|بيانات الموظف)/i.test(first)) {
+        nextOwner = 'creator';
+      } else if (/(مدير القسم|مدير الإدارة)/i.test(first)) {
+        signerStageCounter = Math.max(signerStageCounter, 1);
+        nextOwner = 'signer_1';
+      } else if (/(المدير المالي|الأداء المال|المراجعة المالية)/i.test(first)) {
+        signerStageCounter = Math.max(signerStageCounter, 2);
+        nextOwner = 'signer_2';
+      } else if (/(الرئيس التنفيذي|المدير العام)/i.test(first)) {
+        signerStageCounter = Math.max(signerStageCounter, 3);
+        nextOwner = 'signer_3';
+      } else {
+        signerStageCounter = Math.min(3, signerStageCounter + 1);
+        nextOwner = (`signer_${signerStageCounter}` as TemplateFieldOwner);
+      }
+      startNewSection(first, nextOwner);
+      continue;
+    }
+
+    // Skip if Firestore variable cap reached (25 variables max)
+    if (variables.length >= 25) continue;
+
+    // Detect Yes/No question embedded in second cell (e.g. "توصيات | هل البند مدرجة بالموزانة التقديرية نعم لا")
+    if (rest && /نعم/.test(rest) && /لا/.test(rest)) {
+      const cleanedQuestion = rest
+        .replace(/(^|\s)(نعم|لا)(?=\s|$)/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const qLabel = cleanedQuestion || first;
+      const qKey = makeSafeVariableKey(qLabel, usedKeys);
+      variables.push({
+        key: qKey,
+        label: qLabel,
+        defaultValue: '',
+        inputType: 'yes_no',
+        options: ['نعم', 'لا'],
+        filledBy: currentOwner,
+        required: true,
+        locked: false,
+      });
+      currentSectionBucket.lines.push(`${qLabel}: {{${qKey}}}`);
+
+      if (first && first !== qLabel && variables.length < 25) {
+        const noteKey = makeSafeVariableKey(first, usedKeys);
+        variables.push({
+          key: noteKey,
+          label: first,
+          defaultValue: '',
+          inputType: 'textarea',
+          filledBy: currentOwner,
+          required: false,
+          locked: false,
+          placeholder: `أضف ${first} (اختياري)...`,
+        });
+        currentSectionBucket.lines.push(`${first}: {{${noteKey}}}`);
+      }
+      continue;
+    }
+
+    // Multi-cell row with pre-filled static value (e.g. "نوع الإلتزام | مالى" or "الإسم | سلمان رده المالكي")
+    if (rest) {
+      const labelWithCtx =
+        /^(الإسم|الاسم)$/.test(first) && currentSectionTitle !== 'بيانات النموذج'
+          ? `${first} (${currentSectionTitle.split('(')[0].trim()})`
+          : first;
+      const key = makeSafeVariableKey(labelWithCtx, usedKeys);
+      variables.push({
+        key,
+        label: labelWithCtx,
+        defaultValue: rest,
+        inputType: 'text',
+        filledBy: currentOwner,
+        required: false,
+        locked: true,
+      });
+      currentSectionBucket.lines.push(`${first}: {{${key}}}`);
+      continue;
+    }
+
+    // Single-cell editable form field (e.g. "الإدارة", "المبلغ", "اسم الجهة", "المبررات", "القرار")
+    const inferred = inferSheetFieldInputType(first);
+    const key = makeSafeVariableKey(first, usedKeys);
+    variables.push({
+      key,
+      label: first,
+      defaultValue: '',
+      inputType: inferred.inputType,
+      ...(inferred.options ? { options: inferred.options } : {}),
+      ...(inferred.suffix ? { suffix: inferred.suffix } : {}),
+      filledBy: currentOwner,
+      required: inferred.required,
+      locked: false,
+    });
+    currentSectionBucket.lines.push(`${first}: {{${key}}}`);
+  }
+
+  flushSection();
+
+  const sections =
+    sectionsAccumulator.length > 0
+      ? sectionsAccumulator.map((sec) => ({
+          heading: sec.heading,
+          body: sec.lines.join('\n'),
+        }))
+      : [
+          {
+            heading: 'محتوى النموذج',
+            body:
+              variables.length > 0
+                ? variables.map((v) => `${v.label}: {{${v.key}}}`).join('\n')
+                : title,
+          },
+        ];
+
+  const isFinancialCommitmentSheet =
+    /إلتزام مالي|التزام مالي/i.test(title) ||
+    (sectionsAccumulator.some((s) => /بيانات الجهة/i.test(s.heading)) &&
+      sectionsAccumulator.some((s) => /المدير المالي|الأداء المال/i.test(s.heading)) &&
+      sectionsAccumulator.some((s) => /الرئيس التنفيذي/i.test(s.heading)));
+
+  const originalLine =
+    footerLines.find((l) => /^(الأصل|الاصل)/.test(l))?.replace(/^(الأصل|الاصل)\s*:?\s*/, '') ||
+    'الإدارة المختصة';
+  const copyLine =
+    footerLines.find((l) => /^(صورة|نسخة)/.test(l))?.replace(/^(صورة|نسخة)\s*:?\s*/, '') ||
+    'صاحب الطلب';
+
+  const finManagerVar = variables.find(
+    (v) => v.locked && v.filledBy === 'signer_2' && /الإسم|الاسم/.test(v.label)
+  );
+  const ceoVar = variables.find(
+    (v) => v.locked && v.filledBy === 'signer_3' && /الإسم|الاسم/.test(v.label)
+  );
+
+  // If this CSV matches the Financial Commitment sheet structure, map variable keys so the
+  // dedicated official 5-section tabular sheet renderer populates every box seamlessly.
+  if (isFinancialCommitmentSheet) {
+    for (const v of variables) {
+      if (v.filledBy === 'creator') v.sectionId = 'entity_info';
+      else if (v.filledBy === 'signer_1') v.sectionId = 'dept_manager';
+      else if (v.filledBy === 'signer_2') v.sectionId = 'financial_manager';
+      else if (v.filledBy === 'signer_3') v.sectionId = 'ceo';
+    }
+  }
+
+  const tabularConfig: NonNullable<WordTemplate['tabularConfig']> = isFinancialCommitmentSheet
+    ? {
+        formKind: 'financial_commitment',
+        originalCopyLabel: originalLine,
+        ccCopyLabel: copyLine,
+        defaultSignersMeta: [
+          {
+            order: 1,
+            sectionTitle: 'مدير القسم',
+            defaultName: 'مدير القسم المختص',
+            roleTitle: 'مدير القسم',
+          },
+          {
+            order: 2,
+            sectionTitle: 'المدير المالي (الأداء المالي)',
+            defaultName: finManagerVar?.defaultValue || 'سلمان رده المالكي',
+            roleTitle: 'المدير المالي (الأداء المالي)',
+          },
+          {
+            order: 3,
+            sectionTitle: 'الرئيس التنفيذي',
+            defaultName: ceoVar?.defaultValue || 'د. عبدالله بن علي آل دربه',
+            roleTitle: 'الرئيس التنفيذي',
+          },
+        ],
+        defaultFieldPlacements: FINANCIAL_COMMITMENT_DEFAULT_PLACEMENTS,
+      }
+    : {
+        formKind: 'sheet_grid',
+        originalCopyLabel: originalLine,
+        ccCopyLabel: copyLine,
+        defaultSignersMeta: [
+          { order: 1, sectionTitle: 'المعتمد الأول', defaultName: 'المعتمد الأول', roleTitle: 'مدير القسم' },
+          { order: 2, sectionTitle: 'المعتمد الثاني', defaultName: 'المعتمد الثاني', roleTitle: 'المدير المالي' },
+          { order: 3, sectionTitle: 'الاعتماد النهائي', defaultName: 'الاعتماد النهائي', roleTitle: 'الرئيس التنفيذي' },
+        ],
+        defaultFieldPlacements: [
+          { signerOrder: 1, type: 'signature', x: 66, y: 76.5, width: 25, height: 6.2, label: 'توقيع الطرف #1' },
+          { signerOrder: 1, type: 'date', x: 68, y: 84.5, width: 21, height: 3.8, label: 'التاريخ #1' },
+          { signerOrder: 2, type: 'signature', x: 37.5, y: 76.5, width: 25, height: 6.2, label: 'توقيع الطرف #2' },
+          { signerOrder: 2, type: 'date', x: 39.5, y: 84.5, width: 21, height: 3.8, label: 'التاريخ #2' },
+          { signerOrder: 3, type: 'signature', x: 9, y: 76.5, width: 25, height: 6.2, label: 'توقيع الطرف #3' },
+          { signerOrder: 3, type: 'date', x: 11, y: 84.5, width: 21, height: 3.8, label: 'التاريخ #3' },
+        ],
+      };
+
+  return {
+    id: `tpl-sheet-${Date.now()}`,
+    title: title.slice(0, 200),
+    category: 'نماذج Google Sheets المستوردة',
+    description: `نموذج جدولي مستورد من (${fileName}) بهيكل وتصميم الشيت المعتمد مع تصنيف الحقول القابلة للتعديل والثابتة والاختيارية.`,
+    refCode: `SHT-${Math.floor(100 + Math.random() * 900)}`,
+    companyName,
+    updatedAt: new Date().toISOString(),
+    sourceType: 'custom',
+    layoutType: 'tabular',
+    ...(isFinancialCommitmentSheet ? { defaultWorkflowId: 'wf-financial-commitment' } : {}),
+    tabularConfig,
+    variables,
+    sections,
+    footerNote:
+      footerLines.length > 0
+        ? footerLines.join('  |  ')
+        : `الأصل: ${originalLine} · صورة: ${copyLine}`,
+  };
+}
+
+/**
+ * Determines whether a sheet/tabular envelope should display the paperless Request Approval
+ * experience (hiding the raw sheet layout until all signatures complete).
+ */
+export function shouldShowPaperlessRequestView(
+  envelope: Pick<Envelope, 'status'>,
+  mode: 'prepare' | 'sign',
+  isTabularTemplate: boolean
+): boolean {
+  return Boolean(isTabularTemplate && mode === 'sign' && envelope.status !== 'completed');
+}
+
+/**
+ * Gates PDF downloading: for structured sheet/tabular templates, PDF export unlocks ONLY
+ * once ALL required signatures are completed (`status === 'completed'`).
+ */
+export function canDownloadEnvelopePdf(
+  envelope: Pick<Envelope, 'status'>,
+  isTabularTemplate: boolean
+): { allowed: boolean; reason?: string } {
+  if (isTabularTemplate && envelope.status !== 'completed') {
+    return {
+      allowed: false,
+      reason: 'يُفتح زر تحميل ملف PDF الجاهز تلقائياً فور اكتمال جميع التوقيعات المعتمدة.',
+    };
+  }
+  return { allowed: true };
+}
+
+/**
+ * Builds clean, distinct Arabic download filenames for the clean signed document vs. full report copy.
+ */
+export function buildPdfExportFilename(
+  envelope: Pick<Envelope, 'referenceNumber' | 'title'>,
+  variant: 'clean_signed' | 'full_with_report'
+): string {
+  const safeRef = (envelope.referenceNumber || 'DOC').replace(/[^\w\u0600-\u06FF-]+/g, '-');
+  const safeTitle = (envelope.title || 'مستند')
+    .trim()
+    .slice(0, 28)
+    .replace(/[\\/:*?"<>|]+/g, '')
+    .replace(/\s+/g, '-');
+  if (variant === 'clean_signed') {
+    return `${safeRef}-${safeTitle}-المستند-بالتوقيعات.pdf`;
+  }
+  return `${safeRef}-${safeTitle}-مع-التقرير.pdf`;
+}

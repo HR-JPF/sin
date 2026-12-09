@@ -1,4 +1,4 @@
-import { Check } from 'lucide-react';
+import { Check, Lock } from 'lucide-react';
 import type { Department, TemplateVariable } from '../types';
 
 interface DynamicFormFieldInputProps {
@@ -20,7 +20,32 @@ export function DynamicFormFieldInput({
 }: DynamicFormFieldInputProps) {
   const inputType = variable.inputType || 'text';
   const inputId = `${idPrefix}-${variable.key}`;
-  const isMissingRequired = Boolean(variable.required && (!value || value.trim().length === 0));
+  const isLocked = Boolean(variable.locked);
+  const isMissingRequired = Boolean(
+    !isLocked && variable.required && (!value || value.trim().length === 0)
+  );
+
+  if (isLocked) {
+    const fixedVal = variable.defaultValue || value || '—';
+    return (
+      <div className="space-y-1">
+        <div className="flex items-center justify-between gap-2">
+          <span className="block text-[11px] font-semibold text-slate-700">{variable.label}</span>
+          <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-slate-500">
+            <Lock className="h-3 w-3" />
+            <span>ثابت — غير قابل للتعديل</span>
+          </span>
+        </div>
+        <div
+          id={inputId}
+          aria-readonly="true"
+          className="w-full rounded-md border border-slate-200 bg-slate-100/90 px-2.5 py-1.5 text-xs font-medium text-slate-700 select-text"
+        >
+          {fixedVal}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-1">
@@ -29,9 +54,11 @@ export function DynamicFormFieldInput({
           {variable.label}
           {variable.required && <span className="text-rose-600 mr-1">*</span>}
         </label>
-        {isMissingRequired && (
+        {isMissingRequired ? (
           <span className="text-[10px] font-medium text-amber-700">مطلوب</span>
-        )}
+        ) : !variable.required ? (
+          <span className="text-[10px] font-medium text-slate-400">اختياري</span>
+        ) : null}
       </div>
 
       {inputType === 'department_select' ? (

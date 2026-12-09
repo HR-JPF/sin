@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  FileSpreadsheet,
   FileText,
   FileUp,
   Plus,
@@ -12,7 +13,7 @@ import {
 } from 'lucide-react';
 import type { WordTemplate } from '../types';
 import { parseDocxFileToPages } from '../utils/documentRender';
-import { extractTemplateVariables } from '../utils/workflow';
+import { extractTemplateVariables, parseGoogleSheetCsvToTemplate } from '../utils/workflow';
 import { TemplateFieldsEditorModal } from './TemplateFieldsEditorModal';
 
 interface TemplatesViewProps {
@@ -42,6 +43,7 @@ export function TemplatesView({
   const [editingTemplate, setEditingTemplate] = useState<WordTemplate | null>(null);
   const [confirmDeleteTpl, setConfirmDeleteTpl] = useState<WordTemplate | null>(null);
   const [uploadingDocx, setUploadingDocx] = useState(false);
+  const [importingSheet, setImportingSheet] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
 
   // Create template form state
@@ -106,6 +108,28 @@ export function TemplatesView({
     }
   };
 
+  const handleImportCsvSheetTemplate = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setImportingSheet(true);
+    setUploadError(null);
+    try {
+      const csvText = await file.text();
+      if (!csvText.trim()) {
+        setUploadError('الملف فارغ. يرجى تصدير نموذج Google Sheet بصيغة CSV ثم رفعه هنا.');
+        return;
+      }
+      const newTpl = parseGoogleSheetCsvToTemplate(csvText, file.name);
+      onAddTemplate(newTpl);
+      setEditingTemplate(newTpl);
+    } catch {
+      setUploadError('تعذر قراءة ملف Google Sheet (CSV). يرجى التأكد من حفظ الشيت بصيغة CSV بترميز UTF-8.');
+    } finally {
+      setImportingSheet(false);
+      e.target.value = '';
+    }
+  };
+
   const handleCreateCustomTemplate = (e: React.FormEvent) => {
     e.preventDefault();
     if (!title.trim() || !bodyText.trim()) return;
@@ -151,13 +175,25 @@ export function TemplatesView({
             قوالب وورد الجاهزة للشركة
           </h1>
           <p className="text-sm text-slate-500 mt-1">
-            عرّف نماذج وورد قابلة لإعادة الاستخدام مع حقول متغيرة مثل {'{{اسم_الموظف}}'} أو استورد ملفات .docx مباشرة.
+            عرّف نماذج وورد أو استورد نماذج Google Sheets (CSV) وحدد لكل خانة هل هي قابلة للتعديل أم ثابتة أم اختيارية.
           </p>
         </div>
 
         {canManageTemplates && (
           <div className="flex flex-wrap items-center gap-2.5">
-            <label className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap">
+            <label className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap">
+              <FileSpreadsheet className="h-4 w-4 text-emerald-700" />
+              <span>
+                {importingSheet ? 'جاري تحويل الشيت...' : 'استيراد شيت (Google Sheet / CSV)'}
+              </span>
+              <input
+                type="file"
+                accept=".csv,text/csv,text/plain"
+                onChange={handleImportCsvSheetTemplate}
+                className="sr-only"
+              />
+            </label>
+            <label className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap">
               <FileUp className="h-4 w-4 text-[#0F766E]" />
               <span>{uploadingDocx ? 'جاري استيراد ملف وورد...' : 'استيراد ملف Word (.docx)'}</span>
               <input
@@ -258,11 +294,30 @@ export function TemplatesView({
               <p className="text-xs leading-relaxed text-slate-600">{tpl.description}</p>
 
               {tpl.variables.length > 0 && (
-                <div className="pt-2 border-t border-slate-100 text-[11px] text-slate-500">
-                  الحقول المتغيرة ({tpl.variables.length}):{' '}
-                  <span className="text-slate-700 font-medium">
-                    {tpl.variables.map((v) => v.label).join(' · ')}
-                  </span>
+                <div className="pt-2 border-t border-slate-100 space-y-1 text-[11px] text-slate-500">
+                  <div>
+                    الخانات ({tpl.variables.length}):{' '}
+                    <span className="text-slate-700 font-medium">
+                      {tpl.variables.map((v) => v.label).join(' · ')}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 text-[10px] font-medium">
+                    <span className="text-[#0F766E]">
+                      إلزامي: {tpl.variables.filter((v) => !v.locked && v.required).length}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span className="text-slate-500">
+                      اختياري: {tpl.variables.filter((v) => !v.locked && !v.required).length}
+                    </span>
+                    {tpl.variables.some((v) => v.locked) && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="text-amber-700">
+                          ثابت: {tpl.variables.filter((v) => v.locked).length}
+                        </span>
+                      </>
+                    )}
+                  </div>
                 </div>
               )}
             </div>
@@ -283,7 +338,7 @@ export function TemplatesView({
               </span>
 
               <div className="flex items-center gap-2">
-                {canManageTemplates && tpl.variables.length > 0 && (
+                {canManageTemplates && (
                   <button
                     type="button"
                     data-testid={`edit-template-fields-${tpl.id}`}
@@ -291,7 +346,7 @@ export function TemplatesView({
                     className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:border-[#0F766E] hover:text-[#0F766E] cursor-pointer whitespace-nowrap"
                   >
                     <SlidersHorizontal className="h-3.5 w-3.5" />
-                    <span>تعديل الحقول والخيارات</span>
+                    <span>تعديل الخانات والخيارات</span>
                   </button>
                 )}
 

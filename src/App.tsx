@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { CheckCircle2, Menu } from 'lucide-react';
+import { Bell, CheckCircle2, Menu } from 'lucide-react';
 import {
   EmailAuthProvider,
   onAuthStateChanged,
@@ -21,9 +21,11 @@ import type {
   EnvelopeVisibilityScope,
   MemberAdminInviteMeta,
   OfficialStamp,
+  PdfExportVariant,
   SignatureChangeRequest,
   SignatureField,
   Signer,
+  SystemNotification,
   UserProfile,
   UserRole,
   WhatsAppLog,
@@ -38,11 +40,14 @@ import {
 } from './data/seedData';
 import {
   buildInitialTemplateVariables,
+  buildSystemNotificationForTurn,
   buildTabularDefaultFields,
   buildTemplatePage,
   buildVerificationRecord,
+  buildWhatsAppNotification,
   buildWorkflowSignersAndFields,
   canDeleteMember,
+  canUserEditEnvelopeLayout,
   canUserManageMembers,
   canUserViewEnvelope,
   computeEnvelopeAccessIndex,
@@ -50,8 +55,10 @@ import {
   generateTemporaryPassword,
   generateVerificationCode,
   getDefaultEnvelopeVisibility,
+  getEffectiveAppBaseUrl,
   getEffectiveUserPermissions,
   getSignerColor,
+  resolveSignerRecipientUids,
   syncSignerTurnStatuses,
 } from './utils/workflow';
 import { exportSignedEnvelopePdf } from './utils/documentRender';
@@ -61,14 +68,18 @@ import {
   cleanupSeededDemoTransactionsCloud,
   clearWhatsAppLogsCloud,
   completeMandatoryPasswordChangeCloud,
+  createSystemNotificationCloud,
   deleteDepartmentCloud,
   deleteDirectoryMemberCloud,
   deleteEnvelopeCloud,
+  deleteNotificationCloud,
   deleteStampCloud,
   deleteTemplateCloud,
   deleteWhatsAppLogCloud,
   deleteWorkflowCloud,
   loadEnvelopePagesCloud,
+  markAllNotificationsReadCloud,
+  markNotificationReadCloud,
   provisionDirectMemberAccountCloud,
   recordOwnPasswordChangedCloud,
   reviewSignatureRequestCloud,
@@ -94,6 +105,7 @@ import { DashboardView } from './components/DashboardView';
 import { StudioView } from './components/StudioView';
 import { TemplatesView } from './components/TemplatesView';
 import { WhatsAppView } from './components/WhatsAppView';
+import { NotificationsView } from './components/NotificationsView';
 import { NewEnvelopeModal } from './components/NewEnvelopeModal';
 import { AuditTimelineDrawer } from './components/AuditTimelineDrawer';
 import { WhatsAppDispatchModal } from './components/WhatsAppDispatchModal';
@@ -190,6 +202,7 @@ export default function App() {
   const [envelopes, setEnvelopes] = useState<Envelope[]>([]);
   const [templates, setTemplates] = useState<WordTemplate[]>([]);
   const [whatsappLogs, setWhatsappLogs] = useState<WhatsAppLog[]>([]);
+  const [notifications, setNotifications] = useState<SystemNotification[]>([]);
   const [pagesCache, setPagesCache] = useState<Record<string, DocumentPage[]>>({});
   const pagesCacheRef = useRef<Record<string, DocumentPage[]>>({});
   const [loadingPagesId, setLoadingPagesId] = useState<string | null>(null);
@@ -234,6 +247,7 @@ export default function App() {
           setHasPasswordProvider(false);
           setEnvelopes([]);
           setWhatsappLogs([]);
+          setNotifications([]);
         }
         setAuthReady(true);
         return;
@@ -314,6 +328,7 @@ export default function App() {
           });
         },
         onWhatsappLogs: (items) => setWhatsappLogs(items),
+        onNotifications: (items) => setNotifications(items),
         onAdminInviteMeta: (items) => setAdminInviteMeta(items),
       },
       { isPasswordUser: hasPasswordProvider }
@@ -583,8 +598,13 @@ export default function App() {
   const activeEnvelope = resolvedActiveEnvelope;
 
   const handleOpenStudio = (envelopeId: string, initialMode: 'prepare' | 'sign' = 'prepare') => {
+    const targetEnv = envelopes.find((e) => e.id === envelopeId);
+    const safeMode =
+      initialMode === 'prepare' && targetEnv && canUserEditEnvelopeLayout(targetEnv, currentUser)
+        ? 'prepare'
+        : 'sign';
     setActiveEnvelopeId(envelopeId);
-    setStudioInitialMode(initialMode);
+    setStudioInitialMode(safeMode);
     setActiveTab('studio');
   };
 
@@ -994,6 +1014,223 @@ export default function App() {
     }
   };
 
+  const handleMarkNotificationRead = async (notificationId: string) => {
+    const nowIso = new Date().toISOString();
+    setNotifications((prev) =>
+      prev.map((n) => (n.id === notificationId ? { ...n, read: true, readAt: nowIso } : n))
+    );
+    if (authMode === 'firebase') {
+      await markNotificationReadCloud(notificationId);
+    }
+  };
+
+  const handleMarkAllNotificationsRead = async () => {
+    const unreadIds = notifications.filter((n) => !n.read).map((n) => n.id);
+    if (unreadIds.length === 0) return;
+    const nowIso = new Date().toISOString();
+    setNotifications((prev) => prev.map((n) => ({ ...n, read: true, readAt: n.readAt || nowIso })));
+    if (authMode === 'firebase') {
+      await markAllNotificationsReadCloud(unreadIds);
+    }
+  };
+
+  const handleDeleteNotification = async (notificationId: string) => {
+    setNotifications((prev) => prev.filter((n) => n.id !== notificationId));
+    if (authMode === 'firebase') {
+      await deleteNotificationCloud(notificationId);
+    }
+  };
+
+  /**
+   * Automatically dispatches BOTH an in-app System Notification AND a WhatsApp notification
+   * immediately when a signer finalizes their turn (or when an envelope is dispatched).
+   * - If WhatsApp Cloud API / Webhook is configured on the server: sends silently via `/api/whatsapp/send`.
+   * - Otherwise: saves the prepared WhatsApp notification in logs + immediately opens 1-click WhatsApp Web modal.
+   */
+  const handleAutoNotifyNextTurn = async (
+    updatedEnvelope: Envelope,
+    nextSigner: Signer,
+    actorName: string,
+    isInitialDispatch = false
+  ) => {
+    const nowIso = new Date().toISOString();
+
+    // 1. In-app System Notification(s) for nextSigner (and active delegate if any)
+    const recipients = resolveSignerRecipientUids(nextSigner, directory, nowIso);
+    for (let idx = 0; idx < recipients.length; idx++) {
+      const rec = recipients[idx];
+      const notif = buildSystemNotificationForTurn({
+        orgId: ORG_ID,
+        envelope: updatedEnvelope,
+        recipientUid: rec.uid,
+        recipientName: rec.name,
+        kind: 'turn_ready',
+        actorName,
+        createdByUid: currentUser.uid,
+        signerOrder: nextSigner.order,
+        isInitialDispatch,
+        idSuffix: `${Date.now()}-${idx}-${Math.floor(Math.random() * 900 + 100)}`,
+        nowIso,
+      });
+
+      if (authMode === 'firebase') {
+        void createSystemNotificationCloud(notif, currentUser.uid);
+      }
+      if (rec.uid === currentUser.uid || authMode === 'demo') {
+        setNotifications((prev) =>
+          prev.some((n) => n.id === notif.id) ? prev : [notif, ...prev]
+        );
+      }
+    }
+
+    // 2. Automatic WhatsApp Notification for nextSigner (or active delegate)
+    const activeRecipient = recipients.find((r) => r.isDelegate) || recipients[0];
+    const adminMetaPhone = nextSigner.memberId
+      ? adminInviteMeta.find((m) => m.memberId === nextSigner.memberId)?.phone
+      : undefined;
+    const bestPhone = activeRecipient?.phone || adminMetaPhone || nextSigner.phone || '';
+    const totalSigners = updatedEnvelope.signers.filter((s) => s.role === 'signer').length;
+    const baseUrl = getEffectiveAppBaseUrl();
+    const { message, waWebUrl } = buildWhatsAppNotification({
+      recipientName: activeRecipient?.name || nextSigner.name,
+      phone: bestPhone,
+      documentTitle: updatedEnvelope.title,
+      referenceNumber: updatedEnvelope.referenceNumber,
+      role: nextSigner.role,
+      sequenceOrder: nextSigner.order,
+      totalSigners,
+      noteText: isInitialDispatch
+        ? `توجد لديك معاملة قابلة للتوقيع الآن مرسلة من ${actorName}.`
+        : `توجد لديك معاملة قابلة للتوقيع الآن بعد اعتماد ${actorName}.`,
+      signingUrl: baseUrl,
+    });
+
+    const canSendAutomatically =
+      serverWhatsAppStatus.cloudApiConfigured || serverWhatsAppStatus.webhookConfigured;
+
+    if (canSendAutomatically && bestPhone.trim()) {
+      const mode = serverWhatsAppStatus.cloudApiConfigured ? 'cloud_api' : 'webhook';
+      const channel = mode === 'cloud_api' ? 'whatsapp_api' : 'webhook';
+      try {
+        const idToken = auth.currentUser ? await auth.currentUser.getIdToken() : null;
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (idToken) headers.Authorization = `Bearer ${idToken}`;
+        const res = await fetch('/api/whatsapp/send', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            phone: bestPhone,
+            message,
+            mode,
+            recipientName: activeRecipient?.name || nextSigner.name,
+            envelopeTitle: updatedEnvelope.title,
+            referenceNumber: updatedEnvelope.referenceNumber,
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        const delivered = Boolean(res.ok && data.delivered);
+
+        const waLog: WhatsAppLog = {
+          id: `wa-auto-${Date.now()}`,
+          orgId: ORG_ID,
+          envelopeId: updatedEnvelope.id,
+          envelopeTitle: updatedEnvelope.title,
+          recipientName: activeRecipient?.name || nextSigner.name,
+          phone: bestPhone,
+          channel,
+          status: delivered ? 'sent' : 'preview_ready',
+          message,
+          waWebUrl: data.waWebUrl || waWebUrl,
+          createdByUid: currentUser.uid,
+          timestamp: nowIso,
+        };
+        await handleLogWhatsAppDispatched(
+          updatedEnvelope.id,
+          waLog,
+          delivered
+            ? `إرسال إشعار واتساب تلقائي فوري إلى ${waLog.recipientName} بتوفر المعاملة للتوقيع.`
+            : `تجهيز إشعار واتساب تلقائي إلى ${waLog.recipientName} بتوفر المعاملة للتوقيع.`,
+          delivered ? 'whatsapp_api' : 'whatsapp_web'
+        );
+
+        if (delivered) {
+          showToast(
+            `تم إرسال إشعار النظام والواتساب تلقائياً إلى ${waLog.recipientName} (${updatedEnvelope.referenceNumber}).`
+          );
+          return;
+        }
+      } catch (err) {
+        console.warn('Automatic server WhatsApp dispatch failed, falling back to WhatsApp Web:', err);
+      }
+    }
+
+    // Fallback when WhatsApp Business API / Webhook is not configured on server:
+    // Record automatic notification in WhatsApp log & surface 1-click WhatsApp Web launch modal
+    const fallbackLog: WhatsAppLog = {
+      id: `wa-auto-${Date.now()}`,
+      orgId: ORG_ID,
+      envelopeId: updatedEnvelope.id,
+      envelopeTitle: updatedEnvelope.title,
+      recipientName: activeRecipient?.name || nextSigner.name,
+      phone: bestPhone,
+      channel: 'whatsapp_web',
+      status: 'preview_ready',
+      message,
+      waWebUrl,
+      createdByUid: currentUser.uid,
+      timestamp: nowIso,
+    };
+    void handleLogWhatsAppDispatched(
+      updatedEnvelope.id,
+      fallbackLog,
+      `إرسال إشعار النظام تلقائياً وتجهيز رسالة الواتساب إلى ${fallbackLog.recipientName}.`,
+      'whatsapp_web'
+    );
+    showToast(
+      `تم إرسال إشعار النظام تلقائياً إلى ${fallbackLog.recipientName} وتجهيز رسالة الواتساب.`
+    );
+    setWaModalTarget({ envelope: updatedEnvelope, signerId: nextSigner.id });
+  };
+
+  /**
+   * Sends automatic in-app System Notification to the envelope creator when all signatures
+   * complete, or when a signer returns or rejects the transaction.
+   */
+  const handleNotifyEnvelopeEvent = async (
+    updatedEnvelope: Envelope,
+    kind: 'envelope_completed' | 'envelope_returned' | 'envelope_rejected',
+    actorName: string,
+    reason?: string
+  ) => {
+    const targetUid = updatedEnvelope.createdByUid;
+    if (!targetUid) return;
+    const nowIso = new Date().toISOString();
+    const notif = buildSystemNotificationForTurn({
+      orgId: ORG_ID,
+      envelope: updatedEnvelope,
+      recipientUid: targetUid,
+      recipientName: updatedEnvelope.createdBy || 'منشئ المعاملة',
+      kind,
+      actorName,
+      createdByUid: currentUser.uid,
+      reason,
+      idSuffix: `${Date.now()}-${Math.floor(Math.random() * 900 + 100)}`,
+      nowIso,
+    });
+
+    if (authMode === 'firebase') {
+      void createSystemNotificationCloud(notif, currentUser.uid);
+    }
+    if (targetUid === currentUser.uid || authMode === 'demo') {
+      setNotifications((prev) =>
+        prev.some((n) => n.id === notif.id) ? prev : [notif, ...prev]
+      );
+    }
+    if (kind === 'envelope_completed') {
+      showToast(`اكتملت جميع التوقيعات على «${updatedEnvelope.title}» وتم إشعار منشئ المعاملة.`);
+    }
+  };
+
   const handleSubmitSignatureRequest = async (
     requestType: 'initial' | 'change',
     proposedSignatureUrl: string,
@@ -1324,7 +1561,7 @@ export default function App() {
     setWorkflows((prev) => prev.filter((w) => w.id !== wfId));
   };
 
-  const handleExportPdf = async (env: Envelope) => {
+  const handleExportPdf = async (env: Envelope, variant: PdfExportVariant = 'full_with_report') => {
     setExportingPdf(true);
     try {
       let envToExport = env;
@@ -1337,7 +1574,14 @@ export default function App() {
           envToExport = { ...env, pages: loaded };
         }
       }
-      await exportSignedEnvelopePdf(envToExport);
+      await exportSignedEnvelopePdf(envToExport, variant);
+      if (variant === 'clean_signed') {
+        showToast(`تم تحميل ملف المستند بالتوقيعات فقط (المرجع: ${env.referenceNumber}).`);
+      } else if (variant === 'both') {
+        showToast(`تم تحميل الملفين بنجاح: المستند بالتوقيعات فقط + النسخة الكاملة مع التقرير.`);
+      } else {
+        showToast(`تم تحميل النسخة الكاملة مع تقرير الاعتماد ورمز QR (${env.referenceNumber}).`);
+      }
     } finally {
       setExportingPdf(false);
     }
@@ -1381,10 +1625,24 @@ export default function App() {
           onUpdateEnvelope={handleUpdateEnvelope}
           onDeleteDraft={handleDeleteDraft}
           onOpenWhatsApp={(env, signerId) => setWaModalTarget({ envelope: env, signerId })}
+          onAutoNotifyNextTurn={handleAutoNotifyNextTurn}
+          onNotifyEnvelopeEvent={handleNotifyEnvelopeEvent}
           onOpenVerify={openVerifyScreen}
           onExportPdf={handleExportPdf}
           exportingPdf={exportingPdf}
         />
+
+        {toastMessage && (
+          <div className="fixed bottom-4 left-4 right-4 sm:right-auto sm:max-w-md z-50 pointer-events-none">
+            <div
+              role="status"
+              className="rounded-xl border border-emerald-200 bg-emerald-50 shadow-lg px-4 py-3 text-xs font-semibold text-emerald-900 flex items-center gap-2 pointer-events-auto"
+            >
+              <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
+              <span>{toastMessage}</span>
+            </div>
+          </div>
+        )}
 
         <WhatsAppDispatchModal
           envelope={waModalTarget?.envelope || null}
@@ -1409,13 +1667,22 @@ export default function App() {
     <div className="min-h-screen flex bg-[#F6F8FA] text-slate-900">
       <Sidebar
         activeTab={activeTab}
-        onSelectTab={setActiveTab}
+        onSelectTab={(nextTab) => {
+          if (nextTab === 'studio' && activeEnvelope) {
+            const canPrep =
+              canUserEditEnvelopeLayout(activeEnvelope, currentUser) &&
+              (activeEnvelope.status === 'draft' || activeEnvelope.status === 'returned');
+            setStudioInitialMode(canPrep ? 'prepare' : 'sign');
+          }
+          setActiveTab(nextTab);
+        }}
         onNewEnvelope={() => setShowNewModal(true)}
         currentUser={currentUser}
         authMode={authMode}
         onLogout={handleLogout}
         counts={{
           inProgress: visibleEnvelopes.filter((e) => e.status === 'in_progress').length,
+          unreadNotifications: notifications.filter((n) => !n.read).length,
           templates: templates.length,
           whatsappLogs: whatsappLogs.length,
           workflows: workflows.length,
@@ -1437,17 +1704,28 @@ export default function App() {
             <Menu className="h-5 w-5" />
           </button>
           <span className="text-base font-bold text-slate-900">وثّق</span>
-          {effectivePerms.canCreateEnvelopes ? (
+          <div className="flex items-center gap-1.5">
             <button
               type="button"
-              onClick={() => setShowNewModal(true)}
-              className="rounded-lg bg-[#0F766E] px-3 py-1.5 text-xs font-semibold text-white"
+              onClick={() => setActiveTab('notifications')}
+              aria-label="إشعارات النظام"
+              className="relative p-2 rounded-lg text-slate-700 hover:bg-slate-100"
             >
-              جديد
+              <Bell className="h-5 w-5" />
+              {notifications.some((n) => !n.read) && (
+                <span className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-amber-500" />
+              )}
             </button>
-          ) : (
-            <div className="w-10" aria-hidden="true" />
-          )}
+            {effectivePerms.canCreateEnvelopes && (
+              <button
+                type="button"
+                onClick={() => setShowNewModal(true)}
+                className="rounded-lg bg-[#0F766E] px-3 py-1.5 text-xs font-semibold text-white"
+              >
+                جديد
+              </button>
+            )}
+          </div>
         </header>
 
         <main className="flex-1">
@@ -1484,6 +1762,18 @@ export default function App() {
                 currentUser.role === 'admin' ? handleBulkDeleteEnvelopes : undefined
               }
               onOpenVerify={openVerifyScreen}
+              onExportPdf={handleExportPdf}
+              exportingPdf={exportingPdf}
+            />
+          )}
+
+          {activeTab === 'notifications' && (
+            <NotificationsView
+              notifications={notifications}
+              onOpenEnvelope={handleOpenStudio}
+              onMarkRead={handleMarkNotificationRead}
+              onMarkAllRead={handleMarkAllNotificationsRead}
+              onDeleteNotification={handleDeleteNotification}
             />
           )}
 
