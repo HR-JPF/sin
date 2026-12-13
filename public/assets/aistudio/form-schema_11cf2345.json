@@ -1,0 +1,246 @@
+{
+  "formId": "financial-commitment-approval",
+  "title": "نموذج طلب الموافقة على إلتزام مالي",
+  "organization": "ترميم للتنمية",
+  "language": "ar",
+  "direction": "rtl",
+  "page": {
+    "size": "A4",
+    "widthMm": 210,
+    "heightMm": 297,
+    "widthPt": 595.28,
+    "heightPt": 841.89,
+    "pages": 1
+  },
+  "workflow": [
+    {
+      "step": 1,
+      "role": "requester",
+      "label": "صاحب الطلب ومدير القسم",
+      "fills": "بيانات الجهة",
+      "signs": "deptManager"
+    },
+    {
+      "step": 2,
+      "role": "financeManager",
+      "label": "المدير المالي (الأداء المالى)",
+      "fills": "التوصيات (نعم/لا)",
+      "signs": "financeManager"
+    },
+    {
+      "step": 3,
+      "role": "ceo",
+      "label": "الرئيس التنفيذي",
+      "fills": "القرار",
+      "signs": "ceo"
+    }
+  ],
+  "fields": [
+    {
+      "id": "refNumber",
+      "label": "رقم الطلب",
+      "type": "text",
+      "role": "requester",
+      "note": "اختياري — يظهر أعلى النموذج فقط إذا عُبّئ"
+    },
+    {
+      "id": "department",
+      "label": "الإدارة",
+      "type": "text",
+      "role": "requester",
+      "section": "بيانات الجهة"
+    },
+    {
+      "id": "commitmentType",
+      "label": "نوع الإلتزام",
+      "type": "text",
+      "role": "requester",
+      "section": "بيانات الجهة",
+      "default": "مالى"
+    },
+    {
+      "id": "amount",
+      "label": "المبلغ",
+      "type": "text",
+      "role": "requester",
+      "section": "بيانات الجهة",
+      "note": "يُعرض كما يصل (نسّق الرقم/العملة من طرف المنصة)"
+    },
+    {
+      "id": "entityName",
+      "label": "اسم الجهة",
+      "type": "text",
+      "role": "requester",
+      "section": "بيانات الجهة"
+    },
+    {
+      "id": "justification",
+      "label": "المبررات",
+      "type": "multiline",
+      "role": "requester",
+      "section": "بيانات الجهة",
+      "note": "تتسع الصفحة لحوالي 6 أسطر؛ بعدها ينتقل النموذج لصفحة ثانية"
+    },
+    {
+      "id": "deptManagerName",
+      "label": "مدير القسم",
+      "type": "text",
+      "role": "requester",
+      "section": "بيانات الجهة"
+    },
+    {
+      "id": "deptManagerDate",
+      "label": "التاريخ (توقيع مدير القسم)",
+      "type": "date",
+      "role": "requester",
+      "section": "بيانات الجهة",
+      "note": "نص جاهز للعرض مثل 2026/12/09"
+    },
+    {
+      "id": "budgetIncluded",
+      "label": "هل البند مدرجة بالموزانة التقديرية",
+      "type": "choice",
+      "role": "financeManager",
+      "section": "المدير المالي ( الأداء المالى )",
+      "options": [
+        {
+          "value": "yes",
+          "label": "نعم"
+        },
+        {
+          "value": "no",
+          "label": "لا"
+        }
+      ],
+      "note": "القيم: \"yes\" = نعم، \"no\" = لا، null = بدون تحديد"
+    },
+    {
+      "id": "financeManagerName",
+      "label": "الإسم (المدير المالي)",
+      "type": "text",
+      "role": "financeManager",
+      "section": "المدير المالي ( الأداء المالى )",
+      "default": "سلمان رده المالكي",
+      "note": "قيمة ثابتة في الأصل — يمكن تغييرها"
+    },
+    {
+      "id": "financeManagerDate",
+      "label": "التاريخ (توقيع المدير المالي)",
+      "type": "date",
+      "role": "financeManager",
+      "section": "المدير المالي ( الأداء المالى )",
+      "note": "نص جاهز للعرض"
+    },
+    {
+      "id": "decision",
+      "label": "القرار",
+      "type": "multiline",
+      "role": "ceo",
+      "section": "الرئيس التنفيذي"
+    },
+    {
+      "id": "ceoName",
+      "label": "الإسم (الرئيس التنفيذي)",
+      "type": "text",
+      "role": "ceo",
+      "section": "الرئيس التنفيذي",
+      "default": "د. عبدالله بن علي آل دربه",
+      "note": "قيمة ثابتة في الأصل — يمكن تغييرها"
+    },
+    {
+      "id": "ceoDate",
+      "label": "التاريخ (توقيع الرئيس التنفيذي)",
+      "type": "date",
+      "role": "ceo",
+      "section": "الرئيس التنفيذي",
+      "note": "نص جاهز للعرض"
+    },
+    {
+      "id": "copyOriginal",
+      "label": "الأصل",
+      "type": "text",
+      "section": "أسفل النموذج",
+      "default": "الإدارة المالية"
+    },
+    {
+      "id": "copyTo",
+      "label": "صورة",
+      "type": "text",
+      "section": "أسفل النموذج",
+      "default": "صاحب الطلب"
+    }
+  ],
+  "signatureSlots": [
+    {
+      "id": "deptManager",
+      "label": "توقيع مدير القسم",
+      "role": "requester",
+      "page": 1,
+      "signerNameField": "deptManagerName",
+      "signedDateField": "deptManagerDate",
+      "mm": {
+        "x": 90.95,
+        "y": 124.28,
+        "w": 65.52,
+        "h": 18.01
+      },
+      "pt": {
+        "x": 257.81,
+        "y": 438.56,
+        "w": 185.73,
+        "h": 51.04
+      }
+    },
+    {
+      "id": "financeManager",
+      "label": "توقيع المدير المالي",
+      "role": "financeManager",
+      "page": 1,
+      "signerNameField": "financeManagerName",
+      "signedDateField": "financeManagerDate",
+      "mm": {
+        "x": 90.95,
+        "y": 174.56,
+        "w": 65.52,
+        "h": 18.01
+      },
+      "pt": {
+        "x": 257.81,
+        "y": 296.04,
+        "w": 185.73,
+        "h": 51.04
+      }
+    },
+    {
+      "id": "ceo",
+      "label": "توقيع الرئيس التنفيذي",
+      "role": "ceo",
+      "page": 1,
+      "signerNameField": "ceoName",
+      "signedDateField": "ceoDate",
+      "mm": {
+        "x": 90.95,
+        "y": 231.84,
+        "w": 65.52,
+        "h": 18.01
+      },
+      "pt": {
+        "x": 257.81,
+        "y": 133.67,
+        "w": 185.73,
+        "h": 51.04
+      }
+    }
+  ],
+  "coordinatesNote": {
+    "mm": "مليمتر: x من يسار الصفحة، y من أعلاها (مثل CSS).",
+    "pt": "نقاط PDF: x من يسار الصفحة، y من أسفلها (يصلح مباشرة مع pdf-lib وغيرها).",
+    "valid": "هذه الإحداثيات للتصميم الافتراضي (النصوص داخل ارتفاعها الافتراضي). لو طالت النصوص وتحرّكت الصفوف استخدم getSlotRects() (HTML) أو getSignatureRects() (React) لقراءة المواضع الفعلية."
+  },
+  "files": {
+    "html": "commitment-form.html",
+    "react": "CommitmentForm.tsx",
+    "pdfBlank": "form-blank.pdf",
+    "logo": "logo.jpg"
+  }
+}

@@ -1,15 +1,22 @@
 import mammoth from 'mammoth';
 import { PDFDocument } from 'pdf-lib';
 import QRCode from 'qrcode';
-import type { DocumentPage, Envelope, PdfExportVariant, SignatureField } from '../types';
+import type { DocumentPage, Envelope, PdfExportVariant, SignatureField, WordTemplate } from '../types';
 import {
+  buildFinancialCommitmentPrintHtml,
   buildPdfExportFilename,
   buildSignatureCaptionText,
+  buildTemplatePage,
+  extractFinancialCommitmentViewModel,
+  FINANCIAL_COMMITMENT_DEFAULT_PLACEMENTS,
   formatArabicDateTime,
   formatGregorianDate,
   getEffectiveAppBaseUrl,
+  isFinancialCommitmentPage,
+  isTabularEnvelopePage,
+  OFFICIAL_TARMEEM_LOGO_URL,
   resolveFinancialCommitmentFieldRect,
-  resolveTabularSignerName,
+  stripTemplatePlaceholder,
 } from './workflow';
 
 let pdfWorkerConfigured = false;
@@ -287,20 +294,27 @@ function drawWrappedTextClamped(
 
 /**
  * Draws the exact official Tarmeem («ترميم للتنمية») Financial Commitment company form
- * pixel-for-pixel matching the reference Excel/PDF sheet and TabularSheetPreview.tsx.
+ * pixel-for-pixel matching the reference white Excel sheet and TabularSheetPreview.tsx.
  */
 async function drawTabularFinancialCommitmentPage(
   ctx: CanvasRenderingContext2D,
   _width: number,
   _height: number,
   page: DocumentPage,
-  envelope: Envelope
+  envelope: Pick<Envelope, 'referenceNumber' | 'templateVariables' | 'signers' | 'fields'>,
+  options?: { blank?: boolean }
 ): Promise<void> {
   const snap = page.templateSnapshot;
   if (!snap) return;
 
-  const cfg = snap.tabularConfig;
-  const vars = envelope.templateVariables || {};
+  const vm = extractFinancialCommitmentViewModel({
+    page,
+    referenceNumber: envelope.referenceNumber,
+    templateVariables: envelope.templateVariables,
+    signers: envelope.signers,
+    fields: envelope.fields,
+    blank: options?.blank,
+  });
 
   // Exact table box matching TabularSheetPreview.tsx: x=54..740 (w=686), y=142..898 (h=756)
   const leftEdge = 54;
@@ -313,67 +327,17 @@ async function drawTabularFinancialCommitmentPage(
   const sigValLeftX = labelSplitX - 177; // 410
   const dateLblLeftX = sigValLeftX - 132; // 278
 
-  const findVar = (primaryKey: string, fallbackPattern: RegExp): string => {
-    if (vars[primaryKey] !== undefined && vars[primaryKey].trim() !== '') {
-      return vars[primaryKey];
-    }
-    const matchedEntry = Object.entries(vars).find(
-      ([k, v]) => fallbackPattern.test(k) && v.trim() !== ''
-    );
-    if (matchedEntry) return matchedEntry[1];
-    const defMatch = snap.fieldDefinitions?.find(
-      (f) => f.key === primaryKey || fallbackPattern.test(f.key) || fallbackPattern.test(f.label)
-    );
-    return defMatch?.defaultValue || '';
-  };
-
-  const deptValue = findVar('الإدارة', /^(الإدارة|الادارة)$/).trim();
-  const commitmentType = findVar('نوع_الإلتزام', /نوع.*(إلتزام|التزام)/).trim() || 'مالي';
-  const rawAmount = findVar('المبلغ', /المبلغ/).trim();
-  const amountDisplay = rawAmount
-    ? rawAmount.includes('ريال') || rawAmount.includes('ر.س')
-      ? rawAmount
-      : `${rawAmount} ريال سعودي`
-    : '';
-  const entityName = findVar('اسم_الجهة', /اسم.*الجهة/).trim();
-  const justifications = findVar('المبررات', /المبررات/).trim();
-  const inBudget = findVar('مدرج_بالموازنة', /موازنة|الموزانة|البند/).trim();
-  const financeRecs = findVar('توصيات_المدير_المالي', /^توصيات/).trim();
-  const ceoDecision = findVar('قرار_الرئيس_التنفيذي', /القرار|قرار_الرئيس/).trim();
-  const ceoNotes = findVar('ملاحظات_الرئيس_التنفيذي', /ملاحظات_الرئيس|توجيه/).trim();
-
-  const deptManagerName = resolveTabularSignerName(
-    envelope.signers,
-    1,
-    cfg?.defaultSignersMeta.find((m) => m.order === 1)?.defaultName || ''
-  );
-  const financeManagerName = resolveTabularSignerName(
-    envelope.signers,
-    2,
-    cfg?.defaultSignersMeta.find((m) => m.order === 2)?.defaultName || 'سلمان رده المالكي'
-  );
-  const ceoName = resolveTabularSignerName(
-    envelope.signers,
-    3,
-    cfg?.defaultSignersMeta.find((m) => m.order === 3)?.defaultName || 'د. عبدالله بن علي آل دربه'
-  );
-
-  // 1. Official Top-Right Company Logo («ترميم للتنمية»)
+  // 1. Official Top-Right Company Logo («ترميم للتنمية» — clean edge-to-edge cropped asset)
   try {
-    const logoImg = await loadImage('/assets/tarmeem-logo.jpg');
-    // Crop away the faint 36px JPEG edge and trim excess vertical white padding
-    const sx = 36;
-    const sy = 150;
-    const sw = Math.max(100, logoImg.naturalWidth - 72);
-    const sh = Math.max(100, logoImg.naturalHeight - 300);
+    const logoImg = await loadImage(OFFICIAL_TARMEEM_LOGO_URL);
     const maxW = 154;
-    const maxH = 110;
-    const ratio = Math.min(maxW / sw, maxH / sh);
-    const drawW = sw * ratio;
-    const drawH = sh * ratio;
+    const maxH = 102;
+    const ratio = Math.min(maxW / logoImg.naturalWidth, maxH / logoImg.naturalHeight);
+    const drawW = logoImg.naturalWidth * ratio;
+    const drawH = logoImg.naturalHeight * ratio;
     const drawX = rightEdge - drawW;
-    const drawY = 22 + (maxH - drawH) / 2;
-    ctx.drawImage(logoImg, sx, sy, sw, sh, drawX, drawY, drawW, drawH);
+    const drawY = 26 + (maxH - drawH) / 2;
+    ctx.drawImage(logoImg, drawX, drawY, drawW, drawH);
   } catch {
     ctx.direction = 'rtl';
     ctx.textAlign = 'right';
@@ -383,6 +347,22 @@ async function drawTabularFinancialCommitmentPage(
     ctx.fillStyle = '#4B7F71';
     ctx.font = '500 11px "IBM Plex Sans Arabic", sans-serif';
     ctx.fillText('ترميم المكان لتنمية الإنسان', rightEdge, 108);
+  }
+
+  // 2. Top-Left Header Request Reference Number (opposite logo, omitted on blank printable copies)
+  if (vm.refNumber) {
+    ctx.save();
+    ctx.direction = 'ltr';
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#000000';
+    ctx.font = '600 13.5px "IBM Plex Mono", "IBM Plex Sans Arabic", monospace';
+    const refValWidth = ctx.measureText(vm.refNumber).width;
+    ctx.fillText(vm.refNumber, leftEdge, 82);
+    ctx.direction = 'rtl';
+    ctx.textAlign = 'left';
+    ctx.font = '700 14px "IBM Plex Sans Arabic", sans-serif';
+    ctx.fillText('رقم الطلب:', leftEdge + refValWidth + 8, 82);
+    ctx.restore();
   }
 
   // Helpers for exact Excel-faithful black borders & #BDD6EE blue bands
@@ -474,22 +454,22 @@ async function drawTabularFinancialCommitmentPage(
   };
 
   // Row 1 & Row 2: Main Title + بيانات الجهة
-  drawBlueBanner(142, 36, snap.title || 'نموذج طلب الموافقة على إلتزام مالي', 18);
+  drawBlueBanner(142, 36, vm.title, 18);
   drawBlueBanner(178, 30, 'بيانات الجهة', 15.5);
 
   // Rows 3..8: Request Entity Fields + مدير القسم
-  drawKeyValRow(208, 36, 'الإدارة', deptValue);
-  drawKeyValRow(244, 34, 'نوع الإلتزام', commitmentType);
-  drawKeyValRow(278, 34, 'المبلغ', amountDisplay);
-  drawKeyValRow(312, 38, 'اسم الجهة', entityName);
-  drawKeyValRow(350, 58, 'المبررات', justifications, { multiline: true, maxLines: 3 });
-  drawKeyValRow(408, 36, 'مدير القسم', deptManagerName);
+  drawKeyValRow(208, 36, 'الإدارة', vm.department);
+  drawKeyValRow(244, 34, 'نوع الالتزام', vm.commitmentType);
+  drawKeyValRow(278, 34, 'المبلغ', vm.amountDisplay);
+  drawKeyValRow(312, 38, 'اسم الجهة', vm.entityName);
+  drawKeyValRow(350, 58, 'المبررات', vm.justifications, { multiline: true, maxLines: 3 });
+  drawKeyValRow(408, 36, 'مدير القسم', vm.deptManagerName);
 
   // Row 9: Signer #1 Signature & Date 4-cell row (y=444..494)
   drawFourCellSigDateRow(444, 50, true);
 
-  // Row 10: المدير المالي ( الأداء المالى )
-  drawBlueBanner(494, 34, 'المدير المالي ( الأداء المالى )', 15.5);
+  // Row 10: المدير المالي ( الأداء المالي )
+  drawBlueBanner(494, 34, 'المدير المالي ( الأداء المالي )', 15.5);
 
   // Row 11: توصيات + Budget Yes/No Checkboxes (y=528..600)
   const recY = 528;
@@ -510,10 +490,10 @@ async function drawTabularFinancialCommitmentPage(
   ctx.fillText('توصيات', labelSplitX + labelColW / 2, recY + recH / 2 + 5);
 
   // Budget Question + نعم [☐] + لا [☐] arranged RTL cleanly inside x=54..587
-  const qBaseY = financeRecs ? recY + 28 : recY + 41;
+  const qBaseY = vm.financeRecommendations ? recY + 28 : recY + 41;
   ctx.textAlign = 'right';
   ctx.font = '500 14.5px "IBM Plex Sans Arabic", sans-serif';
-  ctx.fillText('هل البند مدرجة بالموزانة التقديرية', labelSplitX - 24, qBaseY);
+  ctx.fillText('هل البند مدرج بالموازنة التقديرية', labelSplitX - 24, qBaseY);
 
   const drawExcelCheckbox = (boxX: number, boxY: number, checked: boolean) => {
     ctx.fillStyle = '#FFFFFF';
@@ -534,23 +514,23 @@ async function drawTabularFinancialCommitmentPage(
   ctx.fillStyle = '#000000';
   ctx.font = '500 14.5px "IBM Plex Sans Arabic", sans-serif';
   ctx.fillText('نعم', 318, qBaseY);
-  drawExcelCheckbox(258, qBaseY - 16, inBudget === 'نعم');
+  drawExcelCheckbox(258, qBaseY - 16, vm.inBudget === 'نعم');
 
   // لا + checkbox
   ctx.textAlign = 'right';
   ctx.fillStyle = '#000000';
   ctx.font = '500 14.5px "IBM Plex Sans Arabic", sans-serif';
   ctx.fillText('لا', 228, qBaseY);
-  drawExcelCheckbox(178, qBaseY - 16, inBudget === 'لا');
+  drawExcelCheckbox(178, qBaseY - 16, vm.inBudget === 'لا');
 
-  if (financeRecs) {
+  if (vm.financeRecommendations) {
     ctx.direction = 'rtl';
     ctx.textAlign = 'center';
     ctx.fillStyle = '#000000';
     ctx.font = '400 12.5px "IBM Plex Sans Arabic", sans-serif';
     drawWrappedTextClamped(
       ctx,
-      financeRecs,
+      vm.financeRecommendations,
       leftEdge + (labelSplitX - leftEdge) / 2,
       recY + 50,
       labelSplitX - leftEdge - 36,
@@ -559,8 +539,8 @@ async function drawTabularFinancialCommitmentPage(
     );
   }
 
-  // Row 12: الإسم (Finance Manager) (y=600..638)
-  drawKeyValRow(600, 38, 'الإسم', financeManagerName);
+  // Row 12: الاسم (Finance Manager) (y=600..638)
+  drawKeyValRow(600, 38, 'الاسم', vm.financeManagerName);
 
   // Row 13: Signer #2 Signature & Date 4-cell row (y=638..688)
   drawFourCellSigDateRow(638, 50, true);
@@ -587,25 +567,25 @@ async function drawTabularFinancialCommitmentPage(
   ctx.fillText('القرار', labelSplitX + labelColW / 2, decY + decH / 2 + 5);
 
   const decCenterX = leftEdge + (labelSplitX - leftEdge) / 2;
-  if (ceoDecision) {
+  if (vm.ceoDecision) {
     ctx.font = '700 15px "IBM Plex Sans Arabic", sans-serif';
-    ctx.fillText(ceoDecision, decCenterX, ceoNotes ? decY + 36 : decY + decH / 2 + 5);
+    ctx.fillText(vm.ceoDecision, decCenterX, vm.ceoNotes ? decY + 36 : decY + decH / 2 + 5);
   }
-  if (ceoNotes) {
+  if (vm.ceoNotes) {
     ctx.font = '400 13px "IBM Plex Sans Arabic", sans-serif';
     drawWrappedTextClamped(
       ctx,
-      ceoNotes,
+      vm.ceoNotes,
       decCenterX,
-      ceoDecision ? decY + 58 : decY + 34,
+      vm.ceoDecision ? decY + 58 : decY + 34,
       labelSplitX - leftEdge - 36,
       18,
       2
     );
   }
 
-  // Row 16: الإسم (CEO) (y=810..848)
-  drawKeyValRow(810, 38, 'الإسم', ceoName);
+  // Row 16: الاسم (CEO) (y=810..848)
+  drawKeyValRow(810, 38, 'الاسم', vm.ceoName);
 
   // Row 17: Signer #3 Signature & Date 4-cell row (y=848..898)
   drawFourCellSigDateRow(848, 50, false);
@@ -616,8 +596,6 @@ async function drawTabularFinancialCommitmentPage(
   ctx.strokeRect(leftEdge, tableTop, contentW, tableBottom - tableTop);
 
   // Footer Distribution Notes directly below table (right-aligned, NO horizontal rule)
-  const origText = (cfg?.originalCopyLabel || 'الإدارة المالية').replace(/^الأصل\s*:?\s*/, '');
-  const ccText = (cfg?.ccCopyLabel || 'صاحب الطلب').replace(/^صورة\s*:?\s*/, '');
   ctx.direction = 'rtl';
   ctx.textAlign = 'right';
   ctx.fillStyle = '#000000';
@@ -625,8 +603,8 @@ async function drawTabularFinancialCommitmentPage(
   ctx.fillText('الأصل :', rightEdge - 6, tableBottom + 24);
   ctx.fillText('صورة :', rightEdge - 6, tableBottom + 48);
   ctx.font = '500 13.5px "IBM Plex Sans Arabic", sans-serif';
-  ctx.fillText(origText, rightEdge - 78, tableBottom + 24);
-  ctx.fillText(ccText, rightEdge - 78, tableBottom + 48);
+  ctx.fillText(vm.origCopy, rightEdge - 78, tableBottom + 24);
+  ctx.fillText(vm.ccCopy, rightEdge - 78, tableBottom + 48);
 }
 
 /**
@@ -721,12 +699,12 @@ function drawTabularSheetGridPage(
     );
     if (curY + rowH > maxTableBottom + 2) break;
 
-    const rawVal = (vars[def.key] ?? def.defaultValue ?? '').trim();
+    const rawVal = stripTemplatePlaceholder(vars[def.key] ?? def.defaultValue ?? '');
     const displayVal = rawVal
       ? def.suffix && !rawVal.includes(def.suffix) && !rawVal.includes('ر.س')
         ? `${rawVal} ${def.suffix}`
         : rawVal
-      : '—';
+      : '';
 
     ctx.fillStyle = '#F8FAFC';
     ctx.fillRect(splitX, curY, labelW, rowH);
@@ -860,9 +838,8 @@ export async function renderPageWithSignaturesToPng(
   ctx.fillStyle = '#FFFFFF';
   ctx.fillRect(0, 0, width, height);
 
-  const isFinancialCommitmentPage =
-    page.templateSnapshot?.layoutType === 'tabular' &&
-    page.templateSnapshot.tabularConfig?.formKind !== 'sheet_grid';
+  const isFinCommitment = isFinancialCommitmentPage(page, envelope.title);
+  const isTabular = isTabularEnvelopePage(page, undefined, envelope.title);
 
   if (page.imageUrl) {
     try {
@@ -871,8 +848,8 @@ export async function renderPageWithSignaturesToPng(
     } catch {
       // keep crisp white fallback
     }
-  } else if (page.templateSnapshot?.layoutType === 'tabular') {
-    if (page.templateSnapshot.tabularConfig?.formKind === 'sheet_grid') {
+  } else if (isTabular) {
+    if (!isFinCommitment && page.templateSnapshot?.tabularConfig?.formKind === 'sheet_grid') {
       drawTabularSheetGridPage(ctx, width, height, page, envelope);
     } else {
       await drawTabularFinancialCommitmentPage(ctx, width, height, page, envelope);
@@ -936,7 +913,7 @@ export async function renderPageWithSignaturesToPng(
   // Stamp placed fields at exact coordinates and dimensions
   const pageFields = fields.filter((f) => f.page === page.pageNumber);
   for (const field of pageFields) {
-    const rect = resolveFinancialCommitmentFieldRect(field, isFinancialCommitmentPage);
+    const rect = resolveFinancialCommitmentFieldRect(field, isFinCommitment, envelope.signers);
     const fx = (rect.x / 100) * width;
     const fy = (rect.y / 100) * height;
     const fw = (rect.width / 100) * width;
@@ -955,7 +932,7 @@ export async function renderPageWithSignaturesToPng(
         ctx.drawImage(sigImg, dx, dy, drawW, drawH);
 
         const effectiveCaptionSettings =
-          isFinancialCommitmentPage && field.captionSettings === undefined
+          isFinCommitment && field.captionSettings === undefined
             ? { enabled: false, showName: false, showDate: false, showTime: false }
             : field.captionSettings;
 
@@ -999,6 +976,32 @@ export async function renderPageWithSignaturesToPng(
       ctx.font = '600 11px "IBM Plex Sans Arabic", sans-serif';
       ctx.fillText(`${field.label} (${signer?.name || ''})`, fx + fw / 2, fy + fh / 2 + 4);
       ctx.restore();
+    }
+  }
+
+  // Legacy Financial Commitment envelopes (e.g. DOC-2026-6810) created without explicit date fields:
+  // populate the official التاريخ cell automatically for signers who already signed.
+  if (isFinCommitment && page.pageNumber === 1) {
+    for (const signer of envelope.signers) {
+      if (signer.role !== 'signer' || signer.status !== 'signed' || !signer.signedAt) continue;
+      if (signer.order < 1 || signer.order > 3) continue;
+      const hasDateField = pageFields.some(
+        (f) => f.signerId === signer.id && f.type === 'date'
+      );
+      if (hasDateField) continue;
+      const dateSlot = FINANCIAL_COMMITMENT_DEFAULT_PLACEMENTS.find(
+        (p) => p.signerOrder === signer.order && p.type === 'date'
+      );
+      if (!dateSlot) continue;
+      const dx = (dateSlot.x / 100) * width;
+      const dy = (dateSlot.y / 100) * height;
+      const dw = (dateSlot.width / 100) * width;
+      const dh = (dateSlot.height / 100) * height;
+      ctx.direction = 'ltr';
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#000000';
+      ctx.font = '600 13px "IBM Plex Mono", "IBM Plex Sans Arabic", sans-serif';
+      ctx.fillText(formatGregorianDate(signer.signedAt), dx + dw / 2, dy + dh / 2 + 5);
     }
   }
 
@@ -1238,4 +1241,175 @@ export async function exportSignedEnvelopePdf(
     const fullBytes = await buildSinglePdfVariantBytes(envelope, 'full_with_report', qrDataUrl);
     triggerPdfDownload(fullBytes, buildPdfExportFilename(envelope, 'full_with_report'));
   }
+}
+
+/**
+ * Generates and downloads a clean, completely blank printable A4 PDF of the official
+ * Tarmeem Financial Commitment form (empty input cells, unchecked checkboxes, empty
+ * signature & date slots, no request reference number) for manual handwriting/printing.
+ */
+export async function exportBlankFinancialCommitmentPdf(
+  source?: { template?: WordTemplate; page?: DocumentPage }
+): Promise<void> {
+  const page: DocumentPage =
+    source?.page ||
+    (source?.template
+      ? buildTemplatePage(source.template, {})
+      : {
+          pageNumber: 1,
+          width: 794,
+          height: 1123,
+          templateSnapshot: {
+            title: 'نموذج طلب الموافقة على التزام مالي',
+            refCode: 'FRM-FIN-019',
+            companyName: 'ترميم للتنمية',
+            dateLabel: '',
+            paragraphs: [],
+            layoutType: 'tabular',
+            tabularConfig: {
+              formKind: 'financial_commitment',
+              originalCopyLabel: 'الإدارة المالية',
+              ccCopyLabel: 'صاحب الطلب',
+              defaultSignersMeta: [
+                { order: 1, sectionTitle: 'مدير القسم', defaultName: '', roleTitle: 'مدير القسم' },
+                {
+                  order: 2,
+                  sectionTitle: 'المدير المالي ( الأداء المالي )',
+                  defaultName: 'سلمان رده المالكي',
+                  roleTitle: 'المدير المالي (الأداء المالي)',
+                },
+                {
+                  order: 3,
+                  sectionTitle: 'الرئيس التنفيذي',
+                  defaultName: 'د. عبدالله بن علي آل دربه',
+                  roleTitle: 'الرئيس التنفيذي',
+                },
+              ],
+              defaultFieldPlacements: FINANCIAL_COMMITMENT_DEFAULT_PLACEMENTS,
+            },
+          },
+        });
+
+  const scale = 2;
+  const width = page.width || 794;
+  const height = page.height || 1123;
+  const canvas = document.createElement('canvas');
+  canvas.width = width * scale;
+  canvas.height = height * scale;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Canvas context unavailable');
+
+  ctx.scale(scale, scale);
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, width, height);
+
+  await drawTabularFinancialCommitmentPage(
+    ctx,
+    width,
+    height,
+    page,
+    { referenceNumber: '', templateVariables: {}, signers: [], fields: [] },
+    { blank: true }
+  );
+
+  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
+  if (!blob) throw new Error('Failed to render blank PNG');
+  const pngBytes = new Uint8Array(await blob.arrayBuffer());
+
+  const pdfDoc = await PDFDocument.create();
+  const embedded = await pdfDoc.embedPng(pngBytes);
+  const pdfPage = pdfDoc.addPage([width * 0.75, height * 0.75]);
+  pdfPage.drawImage(embedded, {
+    x: 0,
+    y: 0,
+    width: width * 0.75,
+    height: height * 0.75,
+  });
+  const pdfBytes = await pdfDoc.save();
+  triggerPdfDownload(pdfBytes, 'نموذج-طلب-الموافقة-على-التزام-مالي-فارغ.pdf');
+}
+
+/**
+ * Prints ONLY the official Tarmeem Financial Commitment form via an isolated hidden iframe
+ * so users get crisp vector Arabic text & searchable "Save as PDF" output with zero app chrome.
+ */
+export async function printFinancialCommitmentEnvelope(
+  envelope: Envelope,
+  options?: { blank?: boolean }
+): Promise<void> {
+  const firstPage = envelope.pages[0];
+  const vm = extractFinancialCommitmentViewModel({
+    page: firstPage,
+    referenceNumber: envelope.referenceNumber,
+    templateVariables: envelope.templateVariables,
+    signers: envelope.signers,
+    fields: envelope.fields,
+    blank: options?.blank,
+  });
+
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  const absoluteLogoUrl = origin
+    ? `${origin}${OFFICIAL_TARMEEM_LOGO_URL}`
+    : OFFICIAL_TARMEEM_LOGO_URL;
+
+  const html = buildFinancialCommitmentPrintHtml(vm, { logoSrc: absoluteLogoUrl });
+
+  const frame = document.createElement('iframe');
+  frame.setAttribute('aria-hidden', 'true');
+  frame.setAttribute('data-testid', 'vector-print-iframe');
+  frame.style.position = 'fixed';
+  frame.style.right = '0';
+  frame.style.bottom = '0';
+  frame.style.width = '0';
+  frame.style.height = '0';
+  frame.style.border = '0';
+  frame.style.visibility = 'hidden';
+  document.body.appendChild(frame);
+
+  const doc = frame.contentDocument;
+  const win = frame.contentWindow;
+  if (!doc || !win) {
+    frame.remove();
+    return;
+  }
+
+  // Copy font stylesheet links from main document so IBM Plex Sans Arabic loads crisply
+  const fontLinks = Array.from(
+    document.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]')
+  )
+    .map((link) => link.outerHTML)
+    .join('');
+
+  const finalHtml = fontLinks ? html.replace('</head>', `${fontLinks}</head>`) : html;
+
+  doc.open();
+  doc.write(finalHtml);
+  doc.close();
+
+  const imgWaits: Promise<void>[] = Array.from(doc.images).map((img) =>
+    img.complete
+      ? Promise.resolve()
+      : new Promise<void>((resolve) => {
+          img.onload = () => resolve();
+          img.onerror = () => resolve();
+        })
+  );
+  if (doc.fonts && doc.fonts.ready) {
+    imgWaits.push(doc.fonts.ready.then(() => undefined));
+  }
+
+  await Promise.all(imgWaits);
+
+  const cleanup = () => {
+    if (frame.parentNode) {
+      frame.parentNode.removeChild(frame);
+    }
+  };
+
+  win.onafterprint = cleanup;
+  setTimeout(cleanup, 120_000);
+  setTimeout(() => {
+    win.focus();
+    win.print();
+  }, 60);
 }

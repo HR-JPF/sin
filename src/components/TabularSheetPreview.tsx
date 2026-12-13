@@ -1,5 +1,9 @@
 import type { DocumentPage, Signer } from '../types';
-import { resolveTabularSignerName } from '../utils/workflow';
+import {
+  extractFinancialCommitmentViewModel,
+  OFFICIAL_TARMEEM_LOGO_URL,
+  stripTemplatePlaceholder,
+} from '../utils/workflow';
 
 interface TabularSheetPreviewProps {
   page: DocumentPage;
@@ -72,7 +76,9 @@ export function TabularSheetPreview({
             </div>
             <div className="divide-y divide-slate-300">
               {defs.slice(0, 16).map((def) => {
-                const rawVal = (templateVariables[def.key] ?? def.defaultValue ?? '').trim();
+                const rawVal = stripTemplatePlaceholder(
+                  templateVariables[def.key] ?? def.defaultValue ?? ''
+                );
                 const displayVal = rawVal
                   ? def.suffix && !rawVal.includes(def.suffix) && !rawVal.includes('ر.س')
                     ? `${rawVal} ${def.suffix}`
@@ -89,7 +95,7 @@ export function TabularSheetPreview({
                       {def.label}
                     </div>
                     <div className="px-3 py-2 flex items-center text-[12px] font-medium text-slate-900 whitespace-pre-wrap">
-                      {displayVal || <span className="text-slate-300">—</span>}
+                      {displayVal}
                     </div>
                   </div>
                 );
@@ -145,57 +151,15 @@ export function TabularSheetPreview({
     );
   }
 
-  const findVar = (primaryKey: string, fallbackPattern: RegExp): string => {
-    if (templateVariables[primaryKey] !== undefined && templateVariables[primaryKey].trim() !== '') {
-      return templateVariables[primaryKey];
-    }
-    const matchedEntry = Object.entries(templateVariables).find(
-      ([k, v]) => fallbackPattern.test(k) && v.trim() !== ''
-    );
-    if (matchedEntry) return matchedEntry[1];
-    const defMatch = snap.fieldDefinitions?.find(
-      (f) => f.key === primaryKey || fallbackPattern.test(f.key) || fallbackPattern.test(f.label)
-    );
-    return defMatch?.defaultValue || '';
-  };
-
-  const deptValue = findVar('الإدارة', /^(الإدارة|الادارة)$/);
-  const commitmentType = findVar('نوع_الإلتزام', /نوع.*(إلتزام|التزام)/);
-  const rawAmount = findVar('المبلغ', /المبلغ/);
-  const amountDisplay = rawAmount.trim()
-    ? rawAmount.includes('ريال') || rawAmount.includes('ر.س')
-      ? rawAmount
-      : `${rawAmount} ريال سعودي`
-    : '';
-  const entityName = findVar('اسم_الجهة', /اسم.*الجهة/);
-  const justifications = findVar('المبررات', /المبررات/);
-
-  const inBudget = findVar('مدرج_بالموازنة', /موازنة|الموزانة|البند/).trim();
-  const financeRecs = findVar('توصيات_المدير_المالي', /^توصيات/).trim();
-  const ceoDecision = findVar('قرار_الرئيس_التنفيذي', /القرار|قرار_الرئيس/).trim();
-  const ceoNotes = findVar('ملاحظات_الرئيس_التنفيذي', /ملاحظات_الرئيس|توجيه/).trim();
-
-  const deptManagerName = resolveTabularSignerName(
+  const vm = extractFinancialCommitmentViewModel({
+    page,
+    referenceNumber,
+    templateVariables,
     signers,
-    1,
-    cfg?.defaultSignersMeta.find((m) => m.order === 1)?.defaultName || ''
-  );
-  const financeManagerName = resolveTabularSignerName(
-    signers,
-    2,
-    cfg?.defaultSignersMeta.find((m) => m.order === 2)?.defaultName || 'سلمان رده المالكي'
-  );
-  const ceoName = resolveTabularSignerName(
-    signers,
-    3,
-    cfg?.defaultSignersMeta.find((m) => m.order === 3)?.defaultName || 'د. عبدالله بن علي آل دربه'
-  );
+  });
 
-  const isYes = inBudget === 'نعم';
-  const isNo = inBudget === 'لا';
-
-  const origText = (cfg?.originalCopyLabel || 'الإدارة المالية').replace(/^الأصل\s*:?\s*/, '');
-  const ccText = (cfg?.ccCopyLabel || 'صاحب الطلب').replace(/^صورة\s*:?\s*/, '');
+  const isYes = vm.inBudget === 'نعم';
+  const isNo = vm.inBudget === 'لا';
 
   return (
     <div
@@ -209,22 +173,36 @@ export function TabularSheetPreview({
       className="absolute top-0 right-0 bg-white text-black pointer-events-none select-none"
       dir="rtl"
     >
-      {/* Top-Right Official Company Logo (ترميم للتنمية) */}
+      {/* Top Header Bar: Official Company Logo (Right) + Request Reference Number (Left) */}
       <div
         style={{
           position: 'absolute',
           top: '22px',
-          right: '54px',
-          width: '154px',
+          left: '54px',
+          width: '686px',
           height: '110px',
         }}
-        className="overflow-hidden flex items-center justify-center bg-white"
+        className="flex items-center justify-between bg-white"
       >
-        <img
-          src="/assets/tarmeem-logo.jpg"
-          alt="ترميم للتنمية"
-          className="w-[106%] h-[126%] object-contain max-w-none"
-        />
+        <div className="h-[104px] w-[158px] flex items-center justify-start bg-white">
+          <img
+            src={OFFICIAL_TARMEEM_LOGO_URL}
+            alt="ترميم للتنمية"
+            className="max-h-[102px] max-w-[154px] w-auto h-auto object-contain"
+          />
+        </div>
+
+        {vm.refNumber ? (
+          <div
+            data-testid="sheet-header-ref-number"
+            className="text-left text-[14px] text-black whitespace-nowrap"
+          >
+            <span className="font-bold">رقم الطلب: </span>
+            <span dir="ltr" className="inline-block font-mono tabular-nums font-semibold">
+              {vm.refNumber}
+            </span>
+          </div>
+        ) : null}
       </div>
 
       {/* Unified Official Black-Bordered Table (x=54..740, w=686, y=142..898, h=756) */}
@@ -240,7 +218,7 @@ export function TabularSheetPreview({
       >
         {/* Row 1: Main Title Banner (h=36px, y=142..178) */}
         <div className="h-[36px] shrink-0 bg-[#BDD6EE] border-b-2 border-black flex items-center justify-center text-[18px] font-bold text-black">
-          {snap.title || 'نموذج طلب الموافقة على إلتزام مالي'}
+          {vm.title}
         </div>
 
         {/* Row 2: Section 1 Header (h=30px, y=178..208) */}
@@ -254,17 +232,17 @@ export function TabularSheetPreview({
             الإدارة
           </div>
           <div className="px-4 flex items-center justify-center text-[14.5px] font-medium text-black truncate">
-            {deptValue}
+            {vm.department}
           </div>
         </div>
 
-        {/* Row 4: نوع الإلتزام (h=34px, y=244..278) */}
+        {/* Row 4: نوع الالتزام (h=34px, y=244..278) */}
         <div className="grid grid-cols-[153px_1fr] h-[34px] shrink-0 border-b border-black">
           <div className="border-l border-black flex items-center justify-center text-[14.5px] font-medium text-black">
-            نوع الإلتزام
+            نوع الالتزام
           </div>
           <div className="px-4 flex items-center justify-center text-[14.5px] font-medium text-black truncate">
-            {commitmentType || 'مالي'}
+            {vm.commitmentType}
           </div>
         </div>
 
@@ -274,7 +252,7 @@ export function TabularSheetPreview({
             المبلغ
           </div>
           <div className="px-4 flex items-center justify-center text-[14.5px] font-medium text-black truncate">
-            {amountDisplay}
+            {vm.amountDisplay}
           </div>
         </div>
 
@@ -284,7 +262,7 @@ export function TabularSheetPreview({
             اسم الجهة
           </div>
           <div className="px-4 flex items-center justify-center text-[14.5px] font-medium text-black truncate">
-            {entityName}
+            {vm.entityName}
           </div>
         </div>
 
@@ -294,7 +272,7 @@ export function TabularSheetPreview({
             المبررات
           </div>
           <div className="px-4 py-1.5 flex items-center justify-center text-center text-[13.5px] leading-[1.45] text-black whitespace-pre-wrap overflow-hidden">
-            {justifications}
+            {vm.justifications}
           </div>
         </div>
 
@@ -304,7 +282,7 @@ export function TabularSheetPreview({
             مدير القسم
           </div>
           <div className="px-4 flex items-center justify-center text-[14.5px] font-medium text-black truncate">
-            {deptManagerName}
+            {vm.deptManagerName}
           </div>
         </div>
 
@@ -322,7 +300,7 @@ export function TabularSheetPreview({
 
         {/* Row 10: Section 2 Header (h=34px, y=494..528) */}
         <div className="h-[34px] shrink-0 bg-[#BDD6EE] border-b-2 border-black flex items-center justify-center text-[15.5px] font-bold text-black">
-          المدير المالي ( الأداء المالى )
+          المدير المالي ( الأداء المالي )
         </div>
 
         {/* Row 11: توصيات + Budget Yes/No Checkboxes (h=72px, y=528..600) */}
@@ -332,7 +310,7 @@ export function TabularSheetPreview({
           </div>
           <div className="px-4 py-1.5 flex flex-col items-center justify-center gap-1.5 overflow-hidden">
             <div className="flex items-center justify-center gap-5 text-[14.5px] font-medium text-black">
-              <span>هل البند مدرجة بالموزانة التقديرية</span>
+              <span>هل البند مدرج بالموازنة التقديرية</span>
               <span className="inline-flex items-center gap-2">
                 <span>نعم</span>
                 <span className="inline-flex h-[22px] w-[26px] items-center justify-center border-[1.5px] border-[#42719B] bg-white text-[15px] font-bold text-black">
@@ -346,21 +324,21 @@ export function TabularSheetPreview({
                 </span>
               </span>
             </div>
-            {financeRecs && (
+            {vm.financeRecommendations && (
               <div className="text-[12.5px] text-black text-center leading-snug line-clamp-2 max-w-full">
-                {financeRecs}
+                {vm.financeRecommendations}
               </div>
             )}
           </div>
         </div>
 
-        {/* Row 12: الإسم — المدير المالي (h=38px, y=600..638) */}
+        {/* Row 12: الاسم — المدير المالي (h=38px, y=600..638) */}
         <div className="grid grid-cols-[153px_1fr] h-[38px] shrink-0 border-b border-black">
           <div className="border-l border-black flex items-center justify-center text-[14.5px] font-medium text-black">
-            الإسم
+            الاسم
           </div>
           <div className="px-4 flex items-center justify-center text-[15px] font-medium text-black truncate">
-            {financeManagerName}
+            {vm.financeManagerName}
           </div>
         </div>
 
@@ -387,24 +365,24 @@ export function TabularSheetPreview({
             القرار
           </div>
           <div className="px-4 py-2 flex flex-col items-center justify-center text-center overflow-hidden">
-            {ceoDecision && (
-              <div className="text-[15px] font-bold text-black leading-snug">{ceoDecision}</div>
+            {vm.ceoDecision && (
+              <div className="text-[15px] font-bold text-black leading-snug">{vm.ceoDecision}</div>
             )}
-            {ceoNotes && (
+            {vm.ceoNotes && (
               <div className="text-[13px] text-black leading-snug line-clamp-2 mt-1">
-                {ceoNotes}
+                {vm.ceoNotes}
               </div>
             )}
           </div>
         </div>
 
-        {/* Row 16: الإسم — الرئيس التنفيذي (h=38px, y=810..848) */}
+        {/* Row 16: الاسم — الرئيس التنفيذي (h=38px, y=810..848) */}
         <div className="grid grid-cols-[153px_1fr] h-[38px] shrink-0 border-b border-black">
           <div className="border-l border-black flex items-center justify-center text-[14.5px] font-medium text-black">
-            الإسم
+            الاسم
           </div>
           <div className="px-4 flex items-center justify-center text-[15px] font-medium text-black truncate">
-            {ceoName}
+            {vm.ceoName}
           </div>
         </div>
 
@@ -432,11 +410,11 @@ export function TabularSheetPreview({
       >
         <div className="flex items-center gap-6">
           <span className="font-bold min-w-[54px]">الأصل :</span>
-          <span>{origText}</span>
+          <span>{vm.origCopy}</span>
         </div>
         <div className="flex items-center gap-6">
           <span className="font-bold min-w-[54px]">صورة :</span>
-          <span>{ccText}</span>
+          <span>{vm.ccCopy}</span>
         </div>
       </div>
     </div>

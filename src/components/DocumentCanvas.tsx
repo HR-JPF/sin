@@ -4,6 +4,8 @@ import type { DocumentPage, ResizeHandle, SignatureField, Signer } from '../type
 import {
   buildSignatureCaptionText,
   clampFieldGeometry,
+  isFinancialCommitmentPage,
+  isTabularEnvelopePage,
   resizeFieldFromHandle,
   resolveFinancialCommitmentFieldRect,
 } from '../utils/workflow';
@@ -11,6 +13,7 @@ import { TabularSheetPreview } from './TabularSheetPreview';
 
 interface DocumentCanvasProps {
   page: DocumentPage;
+  envelopeTitle?: string;
   referenceNumber: string;
   templateVariables?: Record<string, string>;
   fields: SignatureField[];
@@ -54,6 +57,7 @@ function fieldIcon(type: SignatureField['type']) {
 
 export function DocumentCanvas({
   page,
+  envelopeTitle,
   referenceNumber,
   templateVariables,
   fields,
@@ -69,6 +73,8 @@ export function DocumentCanvas({
   onClickFieldToSign,
 }: DocumentCanvasProps) {
   const editable = mode === 'prepare' && canEdit;
+  const isTabularPage = isTabularEnvelopePage(page, undefined, envelopeTitle);
+  const isFinCommitmentPage = isFinancialCommitmentPage(page, envelopeTitle);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [draggingState, setDraggingState] = useState<{
     fieldId: string;
@@ -145,7 +151,7 @@ export function DocumentCanvas({
             referrerPolicy="no-referrer"
             className="w-full h-full object-contain pointer-events-none select-none"
           />
-        ) : page.templateSnapshot?.layoutType === 'tabular' ? (
+        ) : isTabularPage ? (
           <TabularSheetPreview
             page={page}
             referenceNumber={referenceNumber}
@@ -220,10 +226,12 @@ export function DocumentCanvas({
 
         {/* Placed Interactive Signature / Stamp / Text Fields */}
         {pageFields.map((field) => {
-          const isFinancialCommitmentPage =
-            page.templateSnapshot?.layoutType === 'tabular' &&
-            page.templateSnapshot.tabularConfig?.formKind !== 'sheet_grid';
-          const rect = resolveFinancialCommitmentFieldRect(field, isFinancialCommitmentPage);
+          const isFinancialCommitmentPage = isFinCommitmentPage;
+          const rect = resolveFinancialCommitmentFieldRect(
+            field,
+            isFinancialCommitmentPage,
+            signers
+          );
           const signer = signers.find((s) => s.id === field.signerId);
           const color = signer?.color || '#0F766E';
           const isSelected = mode === 'prepare' && selectedFieldId === field.id;

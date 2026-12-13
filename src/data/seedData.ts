@@ -516,7 +516,7 @@ export const INITIAL_DEMO_SUPERVISOR_USER: UserProfile = {
 export const DEFAULT_FINANCIAL_COMMITMENT_TEMPLATE: WordTemplate = {
   id: 'tpl-financial-commitment',
   orgId: ORG_ID,
-  title: 'نموذج طلب الموافقة على إلتزام مالي',
+  title: 'نموذج طلب الموافقة على التزام مالي',
   category: 'المالية والمشتريات',
   description:
     'قالب جدولي رسمي مطابق لنموذج الشيت المعتمد يجمع بين الكتابة الحرة والاختيارات (الإدارة، نوع الالتزام، الموازنة التقديرية نعم/لا، قرار الرئيس التنفيذي) ومرتبط بمسار اعتماد من 3 مراحل.',
@@ -539,7 +539,7 @@ export const DEFAULT_FINANCIAL_COMMITMENT_TEMPLATE: WordTemplate = {
       },
       {
         order: 2,
-        sectionTitle: 'المدير المالي ( الأداء المالى )',
+        sectionTitle: 'المدير المالي ( الأداء المالي )',
         defaultName: 'سلمان رده المالكي',
         roleTitle: 'المدير المالي (الأداء المالي)',
       },
@@ -564,7 +564,7 @@ export const DEFAULT_FINANCIAL_COMMITMENT_TEMPLATE: WordTemplate = {
     },
     {
       key: 'نوع_الإلتزام',
-      label: 'نوع الإلتزام',
+      label: 'نوع الالتزام',
       defaultValue: 'مالي',
       inputType: 'select',
       options: ['مالي', 'تشغيلي', 'رأسمالي', 'تعاقدي'],
@@ -647,7 +647,7 @@ export const DEFAULT_FINANCIAL_COMMITMENT_TEMPLATE: WordTemplate = {
   sections: [
     {
       heading: 'بيانات الجهة',
-      body: 'الإدارة: {{الإدارة}} | نوع الإلتزام: {{نوع_الإلتزام}} | المبلغ: {{المبلغ}} | اسم الجهة: {{اسم_الجهة}} | المبررات: {{المبررات}}',
+      body: 'الإدارة: {{الإدارة}} | نوع الالتزام: {{نوع_الإلتزام}} | المبلغ: {{المبلغ}} | اسم الجهة: {{اسم_الجهة}} | المبررات: {{المبررات}}',
     },
   ],
   footerNote: 'الأصل: الإدارة المالية · صورة: صاحب الطلب',

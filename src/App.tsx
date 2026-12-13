@@ -33,8 +33,11 @@ import type {
   WordTemplate,
 } from './types';
 import {
+  DEFAULT_FINANCIAL_COMMITMENT_TEMPLATE,
   INITIAL_APPROVAL_WORKFLOWS,
+  INITIAL_DEMO_USER,
   INITIAL_DEPARTMENTS,
+  INITIAL_DIRECTORY,
   INITIAL_STAMPS,
   INITIAL_TEMPLATES,
 } from './data/seedData';
@@ -52,16 +55,23 @@ import {
   canUserViewEnvelope,
   computeEnvelopeAccessIndex,
   computeMissingEnvelopeAccessIndex,
+  FINANCIAL_COMMITMENT_DEFAULT_PLACEMENTS,
   generateTemporaryPassword,
   generateVerificationCode,
   getDefaultEnvelopeVisibility,
   getEffectiveAppBaseUrl,
   getEffectiveUserPermissions,
   getSignerColor,
+  isFinancialCommitmentTitle,
+  normalizeTemplateToOfficialLayout,
   resolveSignerRecipientUids,
   syncSignerTurnStatuses,
 } from './utils/workflow';
-import { exportSignedEnvelopePdf } from './utils/documentRender';
+import {
+  exportBlankFinancialCommitmentPdf,
+  exportSignedEnvelopePdf,
+  printFinancialCommitmentEnvelope,
+} from './utils/documentRender';
 import {
   bootstrapSignedInUser,
   cleanupSeededDemoMembersCloud,
@@ -237,8 +247,127 @@ export default function App() {
       .catch(() => {});
   }, []);
 
-  // Listen to Firebase Auth state
+  // Listen to Firebase Auth state (plus dev-only localhost ?autostart=1 preview mode)
   useEffect(() => {
+    const isDevLocalAutostart =
+      import.meta.env.DEV &&
+      typeof window !== 'undefined' &&
+      (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') &&
+      new URLSearchParams(window.location.search).get('autostart') === '1';
+
+    if (isDevLocalAutostart) {
+      authModeRef.current = 'demo';
+      setAuthMode('demo');
+      setCurrentUser(INITIAL_DEMO_USER);
+      setDirectory(INITIAL_DIRECTORY);
+      setStamps(INITIAL_STAMPS);
+      setWorkflows(INITIAL_APPROVAL_WORKFLOWS);
+      setTemplates(INITIAL_TEMPLATES);
+      const demoVars: Record<string, string> = {
+        الإدارة: 'إدارة المشاريع',
+        نوع_الإلتزام: 'مالي',
+        المبلغ: '45,000',
+        اسم_الجهة: 'مؤسسة البناء الحديث',
+        المبررات: 'تأهيل وترميم منزل مستفيد وفق خطة الربع الأول المعتمدة',
+        مدرج_بالموازنة: 'نعم',
+        توصيات_المدير_المالي: 'البند مدرج بالموازنة التقديرية المعتمدة للعام المالي.',
+        قرار_الرئيس_التنفيذي: 'موافق',
+        ملاحظات_الرئيس_التنفيذي: 'يُعتمد الصرف وفق الأنظمة المتبعة.',
+      };
+      const demoPage = buildTemplatePage(DEFAULT_FINANCIAL_COMMITMENT_TEMPLATE, demoVars);
+      const demoSigners: Signer[] = [
+        {
+          id: 'demo-sig-1',
+          memberId: 'mem-1',
+          name: 'خالد المنصور',
+          roleTitle: 'مدير القسم',
+          department: 'إدارة المشاريع',
+          phone: '+966500000001',
+          role: 'signer',
+          order: 1,
+          color: '#0F766E',
+          status: 'signed',
+          signedAt: '2026-12-09T09:15:00.000Z',
+        },
+        {
+          id: 'demo-sig-2',
+          memberId: 'mem-2',
+          name: 'سلمان رده المالكي',
+          roleTitle: 'المدير المالي (الأداء المالي)',
+          department: 'الإدارة المالية',
+          phone: '+966500000002',
+          role: 'signer',
+          order: 2,
+          color: '#1D4ED8',
+          status: 'signed',
+          signedAt: '2026-12-09T10:20:00.000Z',
+        },
+        {
+          id: 'demo-sig-3',
+          memberId: 'mem-3',
+          name: 'د. عبدالله بن علي آل دربه',
+          roleTitle: 'الرئيس التنفيذي',
+          department: 'الإدارة العليا',
+          phone: '+966500000003',
+          role: 'signer',
+          order: 3,
+          color: '#7C3AED',
+          status: 'signed',
+          signedAt: '2026-12-09T11:05:00.000Z',
+        },
+      ];
+      const placements = DEFAULT_FINANCIAL_COMMITMENT_TEMPLATE.tabularConfig?.defaultFieldPlacements || [];
+      const demoFields = buildTabularDefaultFields(placements, demoSigners, 'demo-fc').map((f) => ({
+        ...f,
+        value: f.type === 'date' ? '09/12/2026' : INITIAL_DEMO_USER.approvedSignatureUrl,
+        signedAt: '2026-12-09T11:05:00.000Z',
+      }));
+      const completedDemoEnv: Envelope = {
+        id: 'env-demo-fc-completed',
+        orgId: INITIAL_DEMO_USER.orgId,
+        referenceNumber: 'DOC-2026-6810',
+        verificationCode: 'WTHQ-DEMO6810',
+        title: DEFAULT_FINANCIAL_COMMITMENT_TEMPLATE.title,
+        sourceType: 'template',
+        fileName: 'نموذج-التزام-مالي.pdf',
+        templateId: DEFAULT_FINANCIAL_COMMITMENT_TEMPLATE.id,
+        templateVariables: demoVars,
+        pages: [demoPage],
+        status: 'completed',
+        enforceSequence: true,
+        createdBy: INITIAL_DEMO_USER.name,
+        createdByUid: INITIAL_DEMO_USER.uid,
+        createdAt: '2026-12-09T08:30:00.000Z',
+        updatedAt: '2026-12-09T11:05:00.000Z',
+        signers: demoSigners,
+        fields: demoFields,
+        notes: [],
+        events: [
+          {
+            id: 'ev-demo-1',
+            type: 'created',
+            actorName: INITIAL_DEMO_USER.name,
+            timestamp: '2026-12-09T08:30:00.000Z',
+            details: 'تم إنشاء نموذج طلب الموافقة على التزام مالي',
+            channel: 'platform',
+          },
+          {
+            id: 'ev-demo-2',
+            type: 'completed',
+            actorName: 'منصة وثّق',
+            timestamp: '2026-12-09T11:05:00.000Z',
+            details: 'اكتملت جميع التوقيعات المعتمدة',
+            channel: 'platform',
+          },
+        ],
+      };
+      setEnvelopes([completedDemoEnv]);
+      setPagesCache({ [completedDemoEnv.id]: [demoPage] });
+      setActiveEnvelopeId(completedDemoEnv.id);
+      setAuthReady(true);
+      return;
+    }
+
     const unsubAuth = onAuthStateChanged(auth, async (fbUser) => {
       if (!fbUser) {
         if (authModeRef.current !== 'demo') {
@@ -315,7 +444,7 @@ export default function App() {
         onStamps: (items) => setStamps(items),
         onSignatureRequests: (items) => setSignatureRequests(items),
         onWorkflows: (items) => setWorkflows(items),
-        onTemplates: (items) => setTemplates(items),
+        onTemplates: (items) => setTemplates(items.map(normalizeTemplateToOfficialLayout)),
         onEnvelopes: (items) => {
           setEnvelopes((prev) => {
             const prevPagesMap = new Map(
@@ -629,10 +758,19 @@ export default function App() {
     let fields: SignatureField[] = [];
     let enforceSequence = true;
 
-    const chosenTemplate = payload.templateId
+    const rawChosenTemplate = payload.templateId
       ? templates.find((t) => t.id === payload.templateId)
       : undefined;
-    const tabularPlacements = chosenTemplate?.tabularConfig?.defaultFieldPlacements;
+    const chosenTemplate = rawChosenTemplate
+      ? normalizeTemplateToOfficialLayout(rawChosenTemplate)
+      : undefined;
+    const isFinancialCommitment = Boolean(
+      chosenTemplate?.tabularConfig?.formKind === 'financial_commitment' ||
+        isFinancialCommitmentTitle(payload.title)
+    );
+    const tabularPlacements =
+      chosenTemplate?.tabularConfig?.defaultFieldPlacements ||
+      (isFinancialCommitment ? FINANCIAL_COMMITMENT_DEFAULT_PLACEMENTS : undefined);
 
     const chosenWf = payload.workflowId
       ? workflows.find((w) => w.id === payload.workflowId)
@@ -766,7 +904,8 @@ export default function App() {
     }
   };
 
-  const handleUseTemplate = (template: WordTemplate) => {
+  const handleUseTemplate = (rawTemplate: WordTemplate) => {
+    const template = normalizeTemplateToOfficialLayout(rawTemplate);
     const defaults = buildInitialTemplateVariables(template);
     handleCreateEnvelope({
       title: template.title,
@@ -1587,6 +1726,36 @@ export default function App() {
     }
   };
 
+  const handlePrintVectorEnvelope = async (env: Envelope) => {
+    try {
+      let envToPrint = env;
+      if (env.pages.length === 0 && authMode === 'firebase') {
+        const cached = pagesCacheRef.current[env.id];
+        const loaded = cached?.length ? cached : await loadEnvelopePagesCloud(env.id);
+        if (loaded.length > 0) {
+          pagesCacheRef.current = { ...pagesCacheRef.current, [env.id]: loaded };
+          setPagesCache((prev) => ({ ...prev, [env.id]: loaded }));
+          envToPrint = { ...env, pages: loaded };
+        }
+      }
+      await printFinancialCommitmentEnvelope(envToPrint);
+    } catch {
+      showToast('تعذر تجهيز نافذة الطباعة النصية حالياً.');
+    }
+  };
+
+  const handleDownloadBlankForm = async (env: Envelope) => {
+    setExportingPdf(true);
+    try {
+      await exportBlankFinancialCommitmentPdf({ page: env.pages[0] });
+      showToast('تم تحميل نسخة فارغة من نموذج الالتزام المالي جاهزة للطباعة اليدوية.');
+    } catch {
+      showToast('تعذر تجهيز النسخة الفارغة للطباعة اليدوية.');
+    } finally {
+      setExportingPdf(false);
+    }
+  };
+
   const openVerifyScreen = (code: string) => {
     setVerifyCode(code);
     const url = new URL(window.location.href);
@@ -1629,6 +1798,8 @@ export default function App() {
           onNotifyEnvelopeEvent={handleNotifyEnvelopeEvent}
           onOpenVerify={openVerifyScreen}
           onExportPdf={handleExportPdf}
+          onPrintVector={handlePrintVectorEnvelope}
+          onDownloadBlankForm={handleDownloadBlankForm}
           exportingPdf={exportingPdf}
         />
 
@@ -1763,6 +1934,8 @@ export default function App() {
               }
               onOpenVerify={openVerifyScreen}
               onExportPdf={handleExportPdf}
+              onPrintVector={handlePrintVectorEnvelope}
+              onDownloadBlankForm={handleDownloadBlankForm}
               exportingPdf={exportingPdf}
             />
           )}

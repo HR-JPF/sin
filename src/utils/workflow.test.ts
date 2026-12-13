@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
 import {
+  buildFinancialCommitmentPrintHtml,
   buildInitialTemplateVariables,
   buildMemberCredentialsWhatsApp,
   buildMemberInviteWhatsApp,
@@ -26,10 +27,13 @@ import {
   canUserUseStamp,
   canUserViewEnvelope,
   clampFieldGeometry,
+  computeCanvasAutoFitZoom,
   computeEnvelopeAccessIndex,
   computeEnvelopeProgress,
   computeMissingEnvelopeAccessIndex,
   computeSlaStatus,
+  escapeHtml,
+  extractFinancialCommitmentViewModel,
   extractPhoneLast4,
   extractTemplateVariables,
   FINANCIAL_COMMITMENT_DEFAULT_PLACEMENTS,
@@ -49,15 +53,22 @@ import {
   hashInviteVerificationCode,
   interpolateTemplateText,
   isDevPreviewOrigin,
+  isFinancialCommitmentPage,
+  isFinancialCommitmentTemplate,
   isInviteValid,
+  isTabularEnvelopePage,
   isVerificationRecordStale,
   moveSignerInSequence,
   moveWorkflowStep,
   normalizeChallengeInput,
+  normalizeFinancialCommitmentText,
   normalizePersonName,
   normalizePublicBaseUrl,
+  normalizeTemplateToOfficialLayout,
   normalizeWhatsAppPhone,
   normalizeWorkflowSteps,
+  OFFICIAL_FINANCIAL_COMMITMENT_TITLE,
+  OFFICIAL_TARMEEM_LOGO_URL,
   parseGoogleSheetCsvToTemplate,
   reorderSignersById,
   resizeFieldFromHandle,
@@ -68,7 +79,10 @@ import {
   resolveUserAssignedSigners,
   sanitizeFirestorePayload,
   shouldShowPaperlessRequestView,
+  stripTemplatePlaceholder,
+  syncFinancialCommitmentFieldsForSigners,
   syncSignerTurnStatuses,
+  validateCreatorRequiredFieldsBeforeDispatch,
   validateNewPassword,
   verifyInviteChallenge,
 } from './workflow.ts';
@@ -1891,4 +1905,356 @@ test('Tarmeem Financial Commitment 4-column placements and legacy coordinate rem
   assert.equal(sigFields.length, 3);
   assert.ok(sigFields.every((f) => f.captionSettings?.enabled === false));
 });
+
+test('legacy SHT-326 template and DOC-2026-6810 page auto-upgrade to official Tarmeem tabular layout', () => {
+  const legacySht326 = {
+    id: 'tpl-legacy-sht-326',
+    title: 'نموذج طلب الموافقة على إلتزام مالي',
+    category: 'نماذج Google Sheets المستوردة',
+    description: 'قالب مستورد سابقاً قبل محرك الجداول',
+    refCode: 'SHT-326',
+    companyName: 'شركة آفاق الأعمال المتقدمة المحدودة',
+    updatedAt: '2026-01-01T00:00:00Z',
+    sourceType: 'custom' as const,
+    variables: [
+      { key: 'الإدارة', label: 'الإدارة', defaultValue: '', filledBy: 'creator' as const, required: true, locked: false },
+      { key: 'نوع_الإلتزام', label: 'نوع الإلتزام', defaultValue: 'مالي', filledBy: 'creator' as const, required: false, locked: true },
+      { key: 'المبلغ', label: 'المبلغ', defaultValue: '', filledBy: 'creator' as const, required: true, locked: false },
+      { key: 'اسم_الجهة', label: 'اسم الجهة', defaultValue: '', filledBy: 'creator' as const, required: true, locked: false },
+      { key: 'المبررات', label: 'المبررات', defaultValue: '', filledBy: 'creator' as const, required: true, locked: false },
+      { key: 'الإسم_2', label: 'الإسم', defaultValue: 'سلمان رده المالكي', filledBy: 'signer_2' as const, required: false, locked: true },
+      { key: 'الإسم_3', label: 'الإسم', defaultValue: 'د. عبدالله بن علي آل دربه', filledBy: 'signer_3' as const, required: false, locked: true },
+    ],
+    sections: [
+      { heading: 'بيانات الجهة', body: 'الإدارة: {{الإدارة}}' },
+      { heading: 'المدير المالي ( الأداء المالى )', body: 'الإسم: {{الإسم_2}}' },
+      { heading: 'الرئيس التنفيذي', body: 'الإسم: {{الإسم_3}}' },
+    ],
+    footerNote: 'الأصل: الإدارة المالية  |  صورة: صاحب الطلب',
+  };
+
+  assert.equal(isFinancialCommitmentTemplate(legacySht326), true);
+
+  const upgraded = normalizeTemplateToOfficialLayout(legacySht326);
+  assert.equal(upgraded.layoutType, 'tabular');
+  assert.equal(upgraded.companyName, 'ترميم للتنمية');
+  assert.equal(upgraded.tabularConfig?.formKind, 'financial_commitment');
+  assert.equal(upgraded.tabularConfig?.originalCopyLabel, 'الإدارة المالية');
+  assert.equal(upgraded.tabularConfig?.ccCopyLabel, 'صاحب الطلب');
+  assert.equal(upgraded.tabularConfig?.defaultFieldPlacements.length, 6);
+
+  // buildTemplatePage also transparently upgrades legacy template snapshots
+  const builtPage = buildTemplatePage(legacySht326, { الإدارة: 'المشاريع' });
+  assert.equal(builtPage.templateSnapshot.layoutType, 'tabular');
+  assert.equal(builtPage.templateSnapshot.tabularConfig?.formKind, 'financial_commitment');
+
+  // Legacy DOC-2026-6810 page saved WITHOUT layoutType or tabularConfig is still detected
+  const legacyDoc6810Page = {
+    pageNumber: 1,
+    width: 794,
+    height: 1123,
+    templateSnapshot: {
+      title: 'نموذج طلب الموافقة على إلتزام مالي',
+      refCode: 'SHT-326',
+      companyName: 'شركة آفاق الأعمال المتقدمة المحدودة',
+      dateLabel: '09/12/2026',
+      paragraphs: [
+        { heading: 'بيانات الجهة', body: 'الإدارة: {{الإدارة}}' },
+        { heading: 'المدير المالي ( الأداء المالى )', body: 'الإسم: سلمان رده المالكي' },
+        { heading: 'الرئيس التنفيذي', body: 'الإسم: د. عبدالله بن علي آل دربه' },
+      ],
+      footerNote: 'الأصل: الإدارة المالية | صورة: صاحب الطلب',
+    },
+  };
+
+  assert.equal(isFinancialCommitmentPage(legacyDoc6810Page, 'نموذج طلب الموافقة على إلتزام مالي'), true);
+  assert.equal(isTabularEnvelopePage(legacyDoc6810Page, null, 'نموذج طلب الموافقة على إلتزام مالي'), true);
+});
+
+test('DOC-2026-6810 generic bottom signature boxes for 2 signers snap into Tarmeem table rows 1 & 2', () => {
+  const twoSigners: Signer[] = [
+    makeSigner({ id: 'sig-ali', name: 'علي زين', order: 1 }),
+    makeSigner({ id: 'sig-omar', name: 'عمر جنيدي', order: 2 }),
+  ];
+
+  // Legacy App.tsx generic bottom boxes (x=62, y=74 and x=14, y=74, w=24, h=9)
+  const aliRect = resolveFinancialCommitmentFieldRect(
+    { signerId: 'sig-ali', type: 'signature', x: 62, y: 74, width: 24, height: 9 },
+    true,
+    twoSigners
+  );
+  assert.equal(aliRect.x, 52.2);
+  assert.equal(aliRect.y, 39.8);
+  assert.equal(aliRect.width, 21.3);
+  assert.equal(aliRect.height, 3.9);
+
+  const omarRect = resolveFinancialCommitmentFieldRect(
+    { signerId: 'sig-omar', type: 'signature', x: 14, y: 74, width: 24, height: 9 },
+    true,
+    twoSigners
+  );
+  assert.equal(omarRect.x, 52.2);
+  assert.equal(omarRect.y, 57.1);
+  assert.equal(omarRect.width, 21.3);
+  assert.equal(omarRect.height, 3.9);
+
+  // Intentional custom admin move (e.g. x=30, y=50, w=20, h=4.5) is preserved untouched
+  const customRect = resolveFinancialCommitmentFieldRect(
+    { signerId: 'sig-ali', type: 'signature', x: 30, y: 50, width: 20, height: 4.5 },
+    true,
+    twoSigners
+  );
+  assert.deepEqual(customRect, { x: 30, y: 50, width: 20, height: 4.5 });
+});
+
+test('syncFinancialCommitmentFieldsForSigners keeps 2-signer and reordered signature+date boxes aligned in table rows', () => {
+  const twoSigners: Signer[] = [
+    makeSigner({ id: 'sig-ali', name: 'علي زين', order: 1 }),
+    makeSigner({ id: 'sig-omar', name: 'عمر جنيدي', order: 2 }),
+  ];
+
+  const synced = syncFinancialCommitmentFieldsForSigners(twoSigners, [], 'sync-test');
+  assert.equal(synced.length, 4);
+
+  const aliSig = synced.find((f) => f.signerId === 'sig-ali' && f.type === 'signature');
+  const aliDate = synced.find((f) => f.signerId === 'sig-ali' && f.type === 'date');
+  const omarSig = synced.find((f) => f.signerId === 'sig-omar' && f.type === 'signature');
+  const omarDate = synced.find((f) => f.signerId === 'sig-omar' && f.type === 'date');
+
+  assert.equal(aliSig?.y, 39.8);
+  assert.equal(aliDate?.y, 40.0);
+  assert.equal(omarSig?.y, 57.1);
+  assert.equal(omarDate?.y, 57.3);
+
+  // Swap order: Omar becomes #1, Ali becomes #2 -> their table rows swap automatically
+  const swappedSigners: Signer[] = [
+    makeSigner({ id: 'sig-omar', name: 'عمر جنيدي', order: 1 }),
+    makeSigner({ id: 'sig-ali', name: 'علي زين', order: 2 }),
+  ];
+  const afterSwap = syncFinancialCommitmentFieldsForSigners(swappedSigners, synced, 'sync-test-2');
+  assert.equal(afterSwap.find((f) => f.signerId === 'sig-omar' && f.type === 'signature')?.y, 39.8);
+  assert.equal(afterSwap.find((f) => f.signerId === 'sig-ali' && f.type === 'signature')?.y, 57.1);
+});
+
+test('validateCreatorRequiredFieldsBeforeDispatch blocks empty/placeholder core fields and stripTemplatePlaceholder yields blank white', () => {
+  const vars = DEFAULT_FINANCIAL_COMMITMENT_TEMPLATE.variables;
+
+  // Unfilled or raw {{...}} placeholder values must block dispatch
+  const badCheck = validateCreatorRequiredFieldsBeforeDispatch(vars, {
+    الإدارة: '{{الإدارة}}',
+    المبلغ: '',
+    اسم_الجهة: '   ',
+    المبررات: '{{المبررات}}',
+  });
+  assert.equal(badCheck.valid, false);
+  assert.ok(badCheck.missingFields.length >= 4);
+
+  // Filling core creator fields passes even when optional / later-stage fields are blank
+  const goodCheck = validateCreatorRequiredFieldsBeforeDispatch(vars, {
+    الإدارة: 'إدارة المشاريع',
+    المبلغ: '15000',
+    اسم_الجهة: 'مؤسسة البناء الحديث',
+    المبررات: 'ترميم مبنى مستفيدين وفق خطة الربع الأول',
+  });
+  assert.equal(goodCheck.valid, true);
+  assert.equal(goodCheck.missingFields.length, 0);
+
+  // stripTemplatePlaceholder removes raw {{...}} and lone dashes
+  assert.equal(stripTemplatePlaceholder('{{الإدارة}}'), '');
+  assert.equal(stripTemplatePlaceholder('—'), '');
+  assert.equal(stripTemplatePlaceholder('  إدارة المشاريع  '), 'إدارة المشاريع');
+});
+
+test('normalizeFinancialCommitmentText fixes legacy Arabic spelling while keeping normal prose intact', () => {
+  assert.equal(
+    normalizeFinancialCommitmentText('نموذج طلب الموافقة على إلتزام مالى'),
+    OFFICIAL_FINANCIAL_COMMITMENT_TITLE
+  );
+  assert.equal(normalizeFinancialCommitmentText('نوع الإلتزام'), 'نوع الالتزام');
+  assert.equal(normalizeFinancialCommitmentText('مالى'), 'مالي');
+  assert.equal(
+    normalizeFinancialCommitmentText('المدير المالي ( الأداء المالى )'),
+    'المدير المالي ( الأداء المالي )'
+  );
+  assert.equal(
+    normalizeFinancialCommitmentText('هل البند مدرجة بالموزانة التقديرية'),
+    'هل البند مدرج بالموازنة التقديرية'
+  );
+  assert.equal(normalizeFinancialCommitmentText('الإسم'), 'الاسم');
+  assert.equal(normalizeFinancialCommitmentText('إدارة المشاريع'), 'إدارة المشاريع');
+});
+
+test('computeCanvasAutoFitZoom scales A4 canvas smoothly for mobile, tablet, and desktop widths', () => {
+  // Mobile 390px viewport with 32px horizontal padding -> ~0.45 zoom
+  const mobileZoom = computeCanvasAutoFitZoom(390, 794, 32);
+  assert.ok(mobileZoom >= 0.44 && mobileZoom <= 0.46, `Expected ~0.45, got ${mobileZoom}`);
+
+  // Desktop 1200px viewport -> capped at 1.0 (never enlarges past 100%)
+  assert.equal(computeCanvasAutoFitZoom(1200, 794, 32), 1);
+
+  // Zero or invalid width returns safe fallback 0.68
+  assert.equal(computeCanvasAutoFitZoom(0, 794, 32), 0.68);
+  assert.equal(computeCanvasAutoFitZoom(-100, 794, 32), 0.68);
+
+  // Extremely narrow container clamps to minZoom (0.32)
+  assert.equal(computeCanvasAutoFitZoom(200, 794, 32), 0.32);
+});
+
+test('extractFinancialCommitmentViewModel supports populated legacy data, signer resolution, and blank mode', () => {
+  const signers: Signer[] = [
+    makeSigner({ id: 's1', name: 'خالد المنصور', order: 1, status: 'signed' }),
+    makeSigner({ id: 's2', name: 'سلمان رده المالكي', order: 2, status: 'signed' }),
+    makeSigner({ id: 's3', name: 'د. عبدالله بن علي آل دربه', order: 3, status: 'waiting' }),
+  ];
+
+  const vm = extractFinancialCommitmentViewModel({
+    referenceNumber: 'DOC-2026-6810',
+    page: {
+      templateSnapshot: {
+        title: 'نموذج طلب الموافقة على إلتزام مالى',
+        refCode: 'SHT-326',
+        companyName: 'ترميم للتنمية',
+        dateLabel: '09/12/2026',
+        paragraphs: [],
+        footerNote: '',
+      },
+    },
+    templateVariables: {
+      الإدارة: 'إدارة المشاريع',
+      نوع_الإلتزام: 'مالى',
+      المبلغ: '45,000',
+      اسم_الجهة: 'مؤسسة البناء الحديث',
+      المبررات: 'تأهيل منزل مستفيد وفق خطة الربع الأول',
+      مدرج_بالموازنة: 'نعم',
+      توصيات_المدير_المالي: 'البند متوفر ضمن الموازنة المعتمدة',
+      قرار_الرئيس_التنفيذي: 'موافق',
+    },
+    signers,
+    fields: [
+      {
+        id: 'f1',
+        signerId: 's1',
+        type: 'signature',
+        page: 1,
+        x: 52.2,
+        y: 39.8,
+        width: 21.3,
+        height: 3.9,
+        label: 'توقيع مدير القسم',
+        required: true,
+        value: 'data:image/png;base64,SIG1',
+      },
+      {
+        id: 'f2',
+        signerId: 's1',
+        type: 'date',
+        page: 1,
+        x: 7.6,
+        y: 40.0,
+        width: 21.3,
+        height: 3.4,
+        label: 'التاريخ',
+        required: true,
+        value: '09/12/2026',
+      },
+    ],
+  });
+
+  assert.equal(vm.refNumber, 'DOC-2026-6810');
+  assert.equal(vm.title, OFFICIAL_FINANCIAL_COMMITMENT_TITLE);
+  assert.equal(vm.commitmentType, 'مالي');
+  assert.equal(vm.department, 'إدارة المشاريع');
+  assert.equal(vm.amountDisplay, '45,000 ريال سعودي');
+  assert.equal(vm.inBudget, 'نعم');
+  assert.equal(vm.deptManagerName, 'خالد المنصور');
+  assert.equal(vm.slots[1].signerName, 'خالد المنصور');
+  assert.equal(vm.slots[1].signatureImageUrl, 'data:image/png;base64,SIG1');
+  assert.equal(vm.slots[1].signedDate, '09/12/2026');
+  assert.equal(vm.financeManagerName, 'سلمان رده المالكي');
+  assert.equal(vm.ceoName, 'د. عبدالله بن علي آل دربه');
+
+  // Blank mode omits reference number, dynamic values, budget checkmarks, and signatures
+  const blankVm = extractFinancialCommitmentViewModel({
+    referenceNumber: 'DOC-2026-6810',
+    templateVariables: {
+      الإدارة: 'إدارة المشاريع',
+      المبلغ: '45,000',
+      مدرج_بالموازنة: 'نعم',
+    },
+    signers,
+    blank: true,
+  });
+
+  assert.equal(blankVm.refNumber, '');
+  assert.equal(blankVm.department, '');
+  assert.equal(blankVm.commitmentType, 'مالي');
+  assert.equal(blankVm.amountDisplay, '');
+  assert.equal(blankVm.inBudget, '');
+  assert.equal(blankVm.deptManagerName, '');
+  assert.equal(blankVm.slots[1].signatureImageUrl, undefined);
+  assert.equal(blankVm.financeManagerName, 'سلمان رده المالكي');
+  assert.equal(blankVm.ceoName, 'د. عبدالله بن علي آل دربه');
+});
+
+test('buildFinancialCommitmentPrintHtml escapes untrusted text, keeps pure white Excel colors, and embeds ref & signatures', () => {
+  assert.equal(escapeHtml('<script>alert("x")</script>'), '&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;');
+
+  const populatedVm = extractFinancialCommitmentViewModel({
+    referenceNumber: 'DOC-2026-7744',
+    templateVariables: {
+      الإدارة: 'إدارة <script>alert(1)</script>',
+      المبلغ: '12,500 ر.س',
+      مدرج_بالموازنة: 'نعم',
+    },
+    signers: [makeSigner({ id: 's1', name: 'علي زين', order: 1, status: 'signed' })],
+    fields: [
+      {
+        id: 'f-sig',
+        signerId: 's1',
+        type: 'signature',
+        page: 1,
+        x: 52.2,
+        y: 39.8,
+        width: 21.3,
+        height: 3.9,
+        label: 'توقيع',
+        required: true,
+        value: 'data:image/png;base64,TESTSIG',
+      },
+      {
+        id: 'f-dt',
+        signerId: 's1',
+        type: 'date',
+        page: 1,
+        x: 7.6,
+        y: 40.0,
+        width: 21.3,
+        height: 3.4,
+        label: 'التاريخ',
+        required: true,
+        value: '09/12/2026',
+      },
+    ],
+  });
+
+  const html = buildFinancialCommitmentPrintHtml(populatedVm, { logoSrc: OFFICIAL_TARMEEM_LOGO_URL });
+  assert.ok(html.includes('DOC-2026-7744'));
+  assert.ok(html.includes('رقم الطلب:'));
+  assert.ok(html.includes('#BDD6EE'));
+  assert.ok(html.includes('#FFFFFF') || html.includes('#ffffff'));
+  assert.ok(html.includes('هل البند مدرج بالموازنة التقديرية'));
+  assert.ok(html.includes('المدير المالي ( الأداء المالي )'));
+  assert.ok(html.includes('data:image/png;base64,TESTSIG'));
+  assert.ok(html.includes('09/12/2026'));
+  assert.equal(html.includes('<script>alert(1)</script>'), false);
+  assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+
+  // Blank print omits رقم الطلب completely
+  const blankVm = extractFinancialCommitmentViewModel({ referenceNumber: 'DOC-2026-7744', blank: true });
+  const blankHtml = buildFinancialCommitmentPrintHtml(blankVm);
+  assert.equal(blankHtml.includes('DOC-2026-7744'), false);
+  assert.equal(blankHtml.includes('رقم الطلب:'), false);
+});
+
+
 

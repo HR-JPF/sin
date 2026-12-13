@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  Download,
   FileSpreadsheet,
   FileText,
   FileUp,
@@ -12,8 +13,15 @@ import {
   ArrowLeft,
 } from 'lucide-react';
 import type { WordTemplate } from '../types';
-import { parseDocxFileToPages } from '../utils/documentRender';
-import { extractTemplateVariables, parseGoogleSheetCsvToTemplate } from '../utils/workflow';
+import {
+  exportBlankFinancialCommitmentPdf,
+  parseDocxFileToPages,
+} from '../utils/documentRender';
+import {
+  extractTemplateVariables,
+  isFinancialCommitmentTemplate,
+  parseGoogleSheetCsvToTemplate,
+} from '../utils/workflow';
 import { TemplateFieldsEditorModal } from './TemplateFieldsEditorModal';
 
 interface TemplatesViewProps {
@@ -44,7 +52,19 @@ export function TemplatesView({
   const [confirmDeleteTpl, setConfirmDeleteTpl] = useState<WordTemplate | null>(null);
   const [uploadingDocx, setUploadingDocx] = useState(false);
   const [importingSheet, setImportingSheet] = useState(false);
+  const [downloadingBlankId, setDownloadingBlankId] = useState<string | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
+
+  const handleDownloadBlankForm = async (tpl: WordTemplate) => {
+    setDownloadingBlankId(tpl.id);
+    try {
+      await exportBlankFinancialCommitmentPdf({ template: tpl });
+    } catch {
+      setUploadError('تعذر تجهيز النسخة الفارغة للطباعة اليدوية حالياً.');
+    } finally {
+      setDownloadingBlankId(null);
+    }
+  };
 
   // Create template form state
   const [title, setTitle] = useState('');
@@ -337,7 +357,23 @@ export function TemplatesView({
                 )}
               </span>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {isFinancialCommitmentTemplate(tpl) && (
+                  <button
+                    type="button"
+                    disabled={downloadingBlankId === tpl.id}
+                    data-testid={`download-blank-template-${tpl.id}`}
+                    onClick={() => handleDownloadBlankForm(tpl)}
+                    title="تحميل نسخة PDF فارغة للطباعة اليدوية"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:border-slate-400 hover:bg-slate-50 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                  >
+                    <Download className="h-3.5 w-3.5 text-slate-600" />
+                    <span>
+                      {downloadingBlankId === tpl.id ? 'جاري التجهيز...' : 'نسخة فارغة للطباعة'}
+                    </span>
+                  </button>
+                )}
+
                 {canManageTemplates && (
                   <button
                     type="button"

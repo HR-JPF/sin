@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   AlignCenterHorizontal,
@@ -21,6 +21,7 @@ import {
   GitBranch,
   GripVertical,
   Lock,
+  Maximize2,
   MessageSquare,
   PenTool,
   Plus,
@@ -71,22 +72,31 @@ import {
   canUserSignWithFixedSignature,
   canUserUseStamp,
   clampFieldGeometry,
+  computeCanvasAutoFitZoom,
   computeSlaStatus,
+  FINANCIAL_COMMITMENT_DEFAULT_PLACEMENTS,
   formatArabicDateTime,
   formatGregorianDate,
   getActiveSigner,
   getSignerColor,
   getSignerFieldCompletion,
   getTemplateFieldsForRole,
+  isFinancialCommitmentPage,
+  isFinancialCommitmentTemplate,
+  isTabularEnvelopePage,
   moveSignerInSequence,
   normalizeSignerOrders,
+  normalizeTemplateToOfficialLayout,
   reorderSignersById,
   resolveEffectiveSigner,
   resolveSignatureCaptionSettings,
   resolveUserAssignedSigners,
   shouldShowPaperlessRequestView,
+  syncFinancialCommitmentFieldsForSigners,
   syncSignerTurnStatuses,
+  validateCreatorRequiredFieldsBeforeDispatch,
 } from '../utils/workflow';
+import { DEFAULT_FINANCIAL_COMMITMENT_TEMPLATE } from '../data/seedData';
 import {
   parseDocxFileToPages,
   parseImageFileToPages,
@@ -128,6 +138,8 @@ interface StudioViewProps {
   ) => void;
   onOpenVerify: (verificationCode: string) => void;
   onExportPdf: (envelope: Envelope, variant: PdfExportVariant) => void;
+  onPrintVector?: (envelope: Envelope) => void;
+  onDownloadBlankForm?: (envelope: Envelope) => void;
   exportingPdf: boolean;
 }
 
@@ -156,6 +168,8 @@ export function StudioView({
   onNotifyEnvelopeEvent,
   onOpenVerify,
   onExportPdf,
+  onPrintVector,
+  onDownloadBlankForm,
   exportingPdf,
 }: StudioViewProps) {
   const canPreviewRoles = canUserPreviewAsAnySigner(currentUser);
@@ -173,9 +187,13 @@ export function StudioView({
   }, [canEditLayout, mode]);
   const [mobilePane, setMobilePane] = useState<'canvas' | 'signers' | 'inspector'>('canvas');
   const [currentPageNum, setCurrentPageNum] = useState(1);
+  const canvasViewportRef = useRef<HTMLDivElement | null>(null);
+  const [autoFit, setAutoFit] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 1024 : false
+  );
   const [zoom, setZoom] = useState(() => {
-    if (typeof window !== 'undefined' && window.innerWidth < 640) {
-      return Math.max(0.4, Math.min(0.55, Math.round(((window.innerWidth - 20) / 794) * 100) / 100));
+    if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+      return computeCanvasAutoFitZoom(window.innerWidth, 794, window.innerWidth < 640 ? 16 : 32);
     }
     return 0.68;
   });
@@ -248,6 +266,8 @@ export function StudioView({
   const [replacingFile, setReplacingFile] = useState(false);
   const [signerFormExpanded, setSignerFormExpanded] = useState(true);
 
+  const [dispatchError, setDispatchError] = useState<string | null>(null);
+
   const currentPage =
     envelope.pages.find((p) => p.pageNumber === currentPageNum) || envelope.pages[0];
 
@@ -256,23 +276,62 @@ export function StudioView({
     [envelope.fields, selectedFieldId]
   );
 
-  const linkedTemplate = useMemo(
-    () => templates.find((t) => t.id === envelope.templateId) || null,
-    [templates, envelope.templateId]
+  const linkedTemplate = useMemo(() => {
+    const found = templates.find((t) => t.id === envelope.templateId) || null;
+    return found ? normalizeTemplateToOfficialLayout(found) : null;
+  }, [templates, envelope.templateId]);
+
+  const isFinancialCommitment = useMemo(
+    () =>
+      isFinancialCommitmentPage(currentPage, envelope.title) ||
+      isFinancialCommitmentTemplate(linkedTemplate),
+    [currentPage, envelope.title, linkedTemplate]
   );
 
-  const isTabularTemplate = Boolean(
-    currentPage?.templateSnapshot?.layoutType === 'tabular' ||
-      linkedTemplate?.layoutType === 'tabular'
+  const isTabularTemplate = useMemo(
+    () => isTabularEnvelopePage(currentPage, linkedTemplate, envelope.title),
+    [currentPage, linkedTemplate, envelope.title]
   );
 
   const paperlessRequestMode = shouldShowPaperlessRequestView(envelope, mode, isTabularTemplate);
   const pdfDownloadGate = canDownloadEnvelopePdf(envelope, isTabularTemplate);
 
-  const activeTemplateVariablesDef = useMemo(
-    () => linkedTemplate?.variables || currentPage?.templateSnapshot?.fieldDefinitions || [],
-    [linkedTemplate, currentPage]
-  );
+  // Automatic responsive A4 fit scaling on mobile and narrow viewports (via ResizeObserver)
+  useEffect(() => {
+    if (!autoFit || paperlessRequestMode) return;
+    const viewportEl = canvasViewportRef.current;
+    if (!viewportEl) return;
+    const pageW = currentPage?.width || 794;
+
+    const recalc = () => {
+      const width = viewportEl.clientWidth;
+      if (width <= 0) return;
+      const horizontalPad = width < 640 ? 16 : 32;
+      setZoom(computeCanvasAutoFitZoom(width, pageW, horizontalPad));
+    };
+
+    recalc();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(recalc);
+    ro.observe(viewportEl);
+    return () => ro.disconnect();
+  }, [autoFit, paperlessRequestMode, currentPage?.width, mobilePane]);
+
+  const activeTemplateVariablesDef = useMemo(() => {
+    if (linkedTemplate?.variables && linkedTemplate.variables.length > 0) {
+      return linkedTemplate.variables;
+    }
+    if (
+      currentPage?.templateSnapshot?.fieldDefinitions &&
+      currentPage.templateSnapshot.fieldDefinitions.length > 0
+    ) {
+      return currentPage.templateSnapshot.fieldDefinitions;
+    }
+    if (isFinancialCommitment) {
+      return DEFAULT_FINANCIAL_COMMITMENT_TEMPLATE.variables;
+    }
+    return [];
+  }, [linkedTemplate, currentPage, isFinancialCommitment]);
 
   const creatorFormFields = useMemo(
     () => getTemplateFieldsForRole(activeTemplateVariablesDef, 'creator'),
@@ -379,7 +438,12 @@ export function StudioView({
     if (!canEditPlacements) return;
     const moved = moveSignerInSequence(envelope.signers, signerId, dir);
     const synced = syncSignerTurnStatuses(moved, envelope.enforceSequence, envelope.status);
-    mutateEnvelope({ signers: synced });
+    if (isFinancialCommitment) {
+      const syncedFields = syncFinancialCommitmentFieldsForSigners(synced, envelope.fields);
+      mutateEnvelope({ signers: synced, fields: syncedFields });
+    } else {
+      mutateEnvelope({ signers: synced });
+    }
   };
 
   const handleDropSigner = (targetId: string) => {
@@ -387,7 +451,12 @@ export function StudioView({
     if (!draggedSignerId || draggedSignerId === targetId) return;
     const reordered = reorderSignersById(envelope.signers, draggedSignerId, targetId);
     const synced = syncSignerTurnStatuses(reordered, envelope.enforceSequence, envelope.status);
-    mutateEnvelope({ signers: synced });
+    if (isFinancialCommitment) {
+      const syncedFields = syncFinancialCommitmentFieldsForSigners(synced, envelope.fields);
+      mutateEnvelope({ signers: synced, fields: syncedFields });
+    } else {
+      mutateEnvelope({ signers: synced });
+    }
     setDraggedSignerId(null);
   };
 
@@ -432,7 +501,12 @@ export function StudioView({
 
     const combined = normalizeSignerOrders([...envelope.signers, nextSigner]);
     const synced = syncSignerTurnStatuses(combined, envelope.enforceSequence, envelope.status);
-    mutateEnvelope({ signers: synced });
+    if (isFinancialCommitment) {
+      const syncedFields = syncFinancialCommitmentFieldsForSigners(synced, envelope.fields);
+      mutateEnvelope({ signers: synced, fields: syncedFields });
+    } else {
+      mutateEnvelope({ signers: synced });
+    }
     if (newSignerRole === 'signer') {
       setSelectedSignerId(nextSigner.id);
     }
@@ -446,7 +520,8 @@ export function StudioView({
     if (!canEditPlacements) return;
     const tabularPlacements =
       linkedTemplate?.tabularConfig?.defaultFieldPlacements ||
-      currentPage?.templateSnapshot?.tabularConfig?.defaultFieldPlacements;
+      currentPage?.templateSnapshot?.tabularConfig?.defaultFieldPlacements ||
+      (isFinancialCommitment ? FINANCIAL_COMMITMENT_DEFAULT_PLACEMENTS : undefined);
 
     const built = buildWorkflowSignersAndFields(wf, directory, {
       idPrefix: `wf-${Date.now()}`,
@@ -473,7 +548,10 @@ export function StudioView({
     const remaining = envelope.signers.filter((s) => s.id !== signerId);
     const synced = syncSignerTurnStatuses(remaining, envelope.enforceSequence, envelope.status);
     const remainingFields = envelope.fields.filter((f) => f.signerId !== signerId);
-    mutateEnvelope({ signers: synced, fields: remainingFields });
+    const finalFields = isFinancialCommitment
+      ? syncFinancialCommitmentFieldsForSigners(synced, remainingFields)
+      : remainingFields;
+    mutateEnvelope({ signers: synced, fields: finalFields });
     if (selectedSignerId === signerId) {
       setSelectedSignerId(synced[0]?.id || '');
     }
@@ -560,6 +638,7 @@ export function StudioView({
   const handleTemplateVariableChange = (key: string, val: string) => {
     const varDef = activeTemplateVariablesDef.find((v) => v.key === key);
     if (varDef?.locked) return;
+    setDispatchError(null);
     const nextVars = { ...(envelope.templateVariables || {}), [key]: val };
     if (isTabularTemplate || envelope.status === 'in_progress') {
       // Tabular sheets read live envelope.templateVariables directly without mutating pages subcollection
@@ -640,6 +719,24 @@ export function StudioView({
 
   const handleDispatchOrResubmitEnvelope = () => {
     if (!canEditLayout) return;
+
+    if (isTabularTemplate && creatorFormFields.length > 0) {
+      const validation = validateCreatorRequiredFieldsBeforeDispatch(
+        activeTemplateVariablesDef,
+        envelope.templateVariables || {}
+      );
+      if (!validation.valid) {
+        const missingLabels = validation.missingFields.map((f) => f.label).join('، ');
+        setDispatchError(
+          `يرجى تعبئة الحقول الأساسية المطلوبة قبل إرسال المعاملة للتوقيع: ${missingLabels}.`
+        );
+        setMode('prepare');
+        setMobilePane('signers');
+        return;
+      }
+    }
+    setDispatchError(null);
+
     const now = new Date().toISOString();
     const isResubmit = envelope.status === 'returned';
     const resetSigners = isResubmit
@@ -1088,6 +1185,14 @@ export function StudioView({
             exporting={exportingPdf}
             prominent={envelope.status === 'completed'}
             onSelectVariant={(variant) => onExportPdf(envelope, variant)}
+            onPrintVector={
+              isFinancialCommitment && onPrintVector ? () => onPrintVector(envelope) : undefined
+            }
+            onDownloadBlank={
+              isFinancialCommitment && onDownloadBlankForm
+                ? () => onDownloadBlankForm(envelope)
+                : undefined
+            }
           />
 
           {deletable && (
@@ -1228,6 +1333,27 @@ export function StudioView({
           <span>
             <strong>معاملة مرفوضة ومغلقة:</strong> {envelope.returnReason || 'تم رفض المعاملة من أحد الموقّعين.'}
           </span>
+        </div>
+      )}
+
+      {dispatchError && (
+        <div
+          role="alert"
+          data-testid="dispatch-validation-alert"
+          className="px-4 lg:px-6 py-2.5 bg-rose-50 border-b border-rose-200 flex items-center justify-between gap-3 text-xs text-rose-900 shrink-0"
+        >
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 text-rose-600 shrink-0" />
+            <span className="font-semibold">{dispatchError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setDispatchError(null)}
+            aria-label="إغلاق تنبيه الإرسال"
+            className="p-1 rounded text-rose-500 hover:bg-rose-100 hover:text-rose-800 cursor-pointer shrink-0"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
 
@@ -1775,22 +1901,46 @@ export function StudioView({
                 <div className="flex items-center gap-1">
                   <button
                     type="button"
-                    onClick={() => setZoom((z) => Math.max(0.38, Math.round((z - 0.08) * 100) / 100))}
+                    onClick={() => {
+                      setAutoFit(false);
+                      setZoom((z) => Math.max(0.32, Math.round((z - 0.08) * 100) / 100));
+                    }}
                     aria-label="تصغير العرض"
                     className="p-1.5 rounded border border-slate-200 text-slate-600 hover:bg-slate-50 cursor-pointer"
                   >
                     <ZoomOut className="h-3.5 w-3.5" />
                   </button>
-                  <span className="w-10 text-center font-mono text-[11px] sm:text-xs tabular-nums text-slate-700">
+                  <span
+                    data-testid="canvas-zoom-percent"
+                    className="w-10 text-center font-mono text-[11px] sm:text-xs tabular-nums text-slate-700"
+                  >
                     {Math.round(zoom * 100)}%
                   </span>
                   <button
                     type="button"
-                    onClick={() => setZoom((z) => Math.min(1.4, Math.round((z + 0.08) * 100) / 100))}
+                    onClick={() => {
+                      setAutoFit(false);
+                      setZoom((z) => Math.min(1.4, Math.round((z + 0.08) * 100) / 100));
+                    }}
                     aria-label="تكبير العرض"
                     className="p-1.5 rounded border border-slate-200 text-slate-600 hover:bg-slate-50 cursor-pointer"
                   >
                     <ZoomIn className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="canvas-autofit-toggle"
+                    aria-pressed={autoFit}
+                    onClick={() => setAutoFit((prev) => !prev)}
+                    title="تصغير تلقائي لملاءمة عرض الشاشة"
+                    className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                      autoFit
+                        ? 'border-[#0F766E] bg-teal-50 text-[#0F766E]'
+                        : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    <Maximize2 className="h-3 w-3 shrink-0" />
+                    <span className="hidden sm:inline">ملاءمة</span>
                   </button>
                 </div>
               </>
@@ -1894,6 +2044,16 @@ export function StudioView({
                     label="تحميل الملف الجاهز (PDF)"
                     exporting={exportingPdf}
                     onSelectVariant={(variant) => onExportPdf(envelope, variant)}
+                    onPrintVector={
+                      isFinancialCommitment && onPrintVector
+                        ? () => onPrintVector(envelope)
+                        : undefined
+                    }
+                    onDownloadBlank={
+                      isFinancialCommitment && onDownloadBlankForm
+                        ? () => onDownloadBlankForm(envelope)
+                        : undefined
+                    }
                   />
                 </div>
               ) : (
@@ -1924,6 +2084,16 @@ export function StudioView({
                     label="تحميل الملف الجاهز (PDF)"
                     exporting={exportingPdf}
                     onSelectVariant={(variant) => onExportPdf(envelope, variant)}
+                    onPrintVector={
+                      isFinancialCommitment && onPrintVector
+                        ? () => onPrintVector(envelope)
+                        : undefined
+                    }
+                    onDownloadBlank={
+                      isFinancialCommitment && onDownloadBlankForm
+                        ? () => onDownloadBlankForm(envelope)
+                        : undefined
+                    }
                   />
                 </div>
               ) : actingSigner.role === 'cc' ? (
@@ -2074,7 +2244,7 @@ export function StudioView({
             )}
 
           {/* Document Canvas OR Paperless Sheet Approval Container */}
-          <div className="flex-1 overflow-auto min-h-0">
+          <div ref={canvasViewportRef} className="flex-1 overflow-auto min-h-0">
             {loadingPages ? (
               <div className="h-full min-h-[320px] flex flex-col items-center justify-center gap-2 p-6 text-center text-slate-600">
                 <div className="h-7 w-7 rounded-full border-2 border-[#0F766E] border-t-transparent animate-spin" />
@@ -2102,6 +2272,7 @@ export function StudioView({
             ) : currentPage ? (
               <DocumentCanvas
                 page={currentPage}
+                envelopeTitle={envelope.title}
                 referenceNumber={envelope.referenceNumber}
                 templateVariables={envelope.templateVariables}
                 fields={envelope.fields}

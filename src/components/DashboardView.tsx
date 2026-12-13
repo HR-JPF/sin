@@ -23,6 +23,7 @@ import {
   getActiveSigner,
   getEffectiveUserPermissions,
   getEnvelopeVisibilityLabel,
+  isFinancialCommitmentTitle,
   normalizePersonName,
 } from '../utils/workflow';
 import { PdfDownloadMenu } from './PdfDownloadMenu';
@@ -41,6 +42,8 @@ interface DashboardViewProps {
   onBulkDeleteEnvelopes?: (envelopes: Envelope[]) => Promise<void> | void;
   onOpenVerify: (verificationCode: string) => void;
   onExportPdf?: (envelope: Envelope, variant: PdfExportVariant) => void;
+  onPrintVector?: (envelope: Envelope) => void;
+  onDownloadBlankForm?: (envelope: Envelope) => void;
   exportingPdf?: boolean;
 }
 
@@ -120,6 +123,8 @@ export function DashboardView({
   onBulkDeleteEnvelopes,
   onOpenVerify,
   onExportPdf,
+  onPrintVector,
+  onDownloadBlankForm,
   exportingPdf = false,
 }: DashboardViewProps) {
   const [query, setQuery] = useState('');
@@ -503,6 +508,16 @@ export function DashboardView({
                           compact
                           exporting={exportingPdf}
                           onSelectVariant={(variant) => onExportPdf(env, variant)}
+                          onPrintVector={
+                            isFinancialCommitmentTitle(env.title) && onPrintVector
+                              ? () => onPrintVector(env)
+                              : undefined
+                          }
+                          onDownloadBlank={
+                            isFinancialCommitmentTitle(env.title) && onDownloadBlankForm
+                              ? () => onDownloadBlankForm(env)
+                              : undefined
+                          }
                         />
                       )}
                       {canEditLayout && (
@@ -760,6 +775,16 @@ export function DashboardView({
                               compact
                               exporting={exportingPdf}
                               onSelectVariant={(variant) => onExportPdf(env, variant)}
+                              onPrintVector={
+                                isFinancialCommitmentTitle(env.title) && onPrintVector
+                                  ? () => onPrintVector(env)
+                                  : undefined
+                              }
+                              onDownloadBlank={
+                                isFinancialCommitmentTitle(env.title) && onDownloadBlankForm
+                                  ? () => onDownloadBlankForm(env)
+                                  : undefined
+                              }
                             />
                           )}
                           <button

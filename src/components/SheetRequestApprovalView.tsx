@@ -19,6 +19,7 @@ import type {
 import {
   canUserSignWithFixedSignature,
   formatArabicDateTime,
+  stripTemplatePlaceholder,
 } from '../utils/workflow';
 import { DynamicFormFieldInput } from './DynamicFormFieldInput';
 
@@ -91,7 +92,7 @@ export function SheetRequestApprovalView({
       continue;
     }
     // Skip future signer empty fields so reviewers only see what has actually been written so far
-    const rawVal = (values[v.key] ?? v.defaultValue ?? '').trim();
+    const rawVal = stripTemplatePlaceholder(values[v.key] ?? v.defaultValue ?? '');
     const owner = v.filledBy || 'creator';
     if (owner !== 'creator' && owner !== 'any' && !v.locked && !rawVal) {
       continue;
@@ -219,7 +220,7 @@ export function SheetRequestApprovalView({
           </div>
           <div className="divide-y divide-slate-100">
             {section.items.map((v) => {
-              const rawVal = (values[v.key] ?? v.defaultValue ?? '').trim();
+              const rawVal = stripTemplatePlaceholder(values[v.key] ?? v.defaultValue ?? '');
               const displayVal = rawVal
                 ? v.suffix && !rawVal.includes(v.suffix) && !rawVal.includes('ر.س')
                   ? `${rawVal} ${v.suffix}`

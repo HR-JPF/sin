@@ -2,6 +2,7 @@ import type {
   ApprovalWorkflow,
   ApprovalWorkflowStep,
   DirectoryMember,
+  DocumentPage,
   Envelope,
   EnvelopeVisibilityScope,
   InviteVerificationMode,
@@ -15,6 +16,7 @@ import type {
   SystemNotification,
   SystemNotificationKind,
   TabularFieldPlacement,
+  TabularTemplateConfig,
   TemplateFieldInputType,
   TemplateFieldOwner,
   TemplateVariable,
@@ -721,32 +723,909 @@ const LEGACY_FIN_COMMITMENT_PRESETS: Array<{
 ];
 
 /**
- * Transparently remaps legacy pre-redesign default coordinates on saved Financial Commitment
- * envelopes into the exact official 4-column company form cells while preserving custom moves.
+ * Strips unresolved `{{variable}}` placeholders and lone dashes so unfilled form cells
+ * render cleanly as blank white spaces matching the official company paper form.
+ */
+export function stripTemplatePlaceholder(value?: string | null): string {
+  if (!value) return '';
+  const cleaned = value.replace(/\{\{\s*[^}]+\s*\}\}/g, '').trim();
+  if (cleaned === '-' || cleaned === '—' || cleaned === '–') return '';
+  return cleaned;
+}
+
+/**
+ * Clean edge-to-edge cropped official Tarmeem («ترميم للتنمية») company logo asset.
+ */
+export const OFFICIAL_TARMEEM_LOGO_URL = '/assets/aistudio/logo_efdf8fcb.jpg';
+
+/**
+ * Canonical linguistically corrected title for the official Tarmeem Financial Commitment form.
+ */
+export const OFFICIAL_FINANCIAL_COMMITMENT_TITLE = 'نموذج طلب الموافقة على التزام مالي';
+
+/**
+ * Corrects legacy Excel Arabic spelling typos («إلتزام»، «مالى»، «الموزانة»، «مدرجة»، «الإسم»)
+ * while keeping all other user text intact.
+ */
+export function normalizeFinancialCommitmentText(raw?: string | null): string {
+  if (!raw) return '';
+  return raw
+    .replace(/الإلتزام/g, 'الالتزام')
+    .replace(/إلتزام/g, 'التزام')
+    .replace(/المالى/g, 'المالي')
+    .replace(/(^|\s)مالى(?=\s|$|[،.])/g, '$1مالي')
+    .replace(/الموزانة/g, 'الموازنة')
+    .replace(/البند\s+مدرجة/g, 'البند مدرج')
+    .replace(/الإسم/g, 'الاسم');
+}
+
+/**
+ * Computes an automatic fit-to-width zoom factor for A4 canvas pages on mobile and narrow panes.
+ */
+export function computeCanvasAutoFitZoom(
+  containerWidthPx: number,
+  pageWidthPx = 794,
+  horizontalPaddingPx = 24
+): number {
+  if (!Number.isFinite(containerWidthPx) || containerWidthPx <= 0 || pageWidthPx <= 0) {
+    return 0.68;
+  }
+  const available = Math.max(240, containerWidthPx - horizontalPaddingPx);
+  const raw = available / pageWidthPx;
+  const clamped = Math.max(0.32, Math.min(1, raw));
+  return Math.round(clamped * 100) / 100;
+}
+
+/**
+ * Matches titles belonging to the official Tarmeem Financial Commitment approval form
+ * (supports both corrected «التزام مالي» and legacy «إلتزام مالي» / «مالى»).
+ */
+export function isFinancialCommitmentTitle(title?: string | null): boolean {
+  if (!title) return false;
+  return /(إلتزام|التزام)\s*(مالي|مالى)/i.test(title);
+}
+
+/**
+ * Canonical check: determines whether a saved or freshly imported WordTemplate is the
+ * official Tarmeem Financial Commitment form (including legacy saved sheets like SHT-326).
+ */
+export function isFinancialCommitmentTemplate(
+  template?: Pick<WordTemplate, 'title' | 'layoutType' | 'tabularConfig' | 'sections'> | null
+): boolean {
+  if (!template) return false;
+  if (template.tabularConfig?.formKind === 'financial_commitment') return true;
+  if (isFinancialCommitmentTitle(template.title)) return true;
+  const headings = (template.sections || []).map((s) => s.heading || '').join(' ');
+  if (
+    /بيانات الجهة/i.test(headings) &&
+    /(المدير المالي|الأداء المال)/i.test(headings) &&
+    /الرئيس التنفيذي/i.test(headings)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Canonical check: determines whether an envelope DocumentPage represents the official Tarmeem
+ * Financial Commitment form (transparently auto-detects legacy envelopes like DOC-2026-6810).
+ */
+export function isFinancialCommitmentPage(
+  page?: Pick<DocumentPage, 'templateSnapshot' | 'imageUrl'> | null,
+  envelopeTitle?: string
+): boolean {
+  if (!page || page.imageUrl || !page.templateSnapshot) return false;
+  const snap = page.templateSnapshot;
+  if (snap.tabularConfig?.formKind === 'sheet_grid') return false;
+  if (snap.tabularConfig?.formKind === 'financial_commitment') return true;
+  if (isFinancialCommitmentTitle(snap.title) || isFinancialCommitmentTitle(envelopeTitle)) {
+    return true;
+  }
+  const headings = (snap.paragraphs || []).map((p) => p.heading || '').join(' ');
+  if (
+    /بيانات الجهة/i.test(headings) &&
+    /(المدير المالي|الأداء المال)/i.test(headings) &&
+    /الرئيس التنفيذي/i.test(headings)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Canonical check: determines whether an envelope page uses a structured tabular sheet layout
+ * (either explicit `layoutType: 'tabular'` OR auto-upgraded legacy Financial Commitment / SHT-* sheet).
+ */
+export function isTabularEnvelopePage(
+  page?: Pick<DocumentPage, 'templateSnapshot' | 'imageUrl'> | null,
+  linkedTemplate?: Pick<WordTemplate, 'title' | 'layoutType' | 'tabularConfig' | 'sections'> | null,
+  envelopeTitle?: string
+): boolean {
+  if (page?.imageUrl) return false;
+  if (page?.templateSnapshot?.layoutType === 'tabular') return true;
+  if (linkedTemplate?.layoutType === 'tabular') return true;
+  if (isFinancialCommitmentPage(page, envelopeTitle)) return true;
+  if (isFinancialCommitmentTemplate(linkedTemplate)) return true;
+  if (page?.templateSnapshot?.refCode?.startsWith('SHT-')) return true;
+  return false;
+}
+
+/**
+ * Auto-upgrades legacy saved Financial Commitment templates (such as SHT-326 imported prior
+ * to the tabular layout engine) into the official Tarmeem («ترميم للتنمية») tabular config.
+ */
+export function normalizeTemplateToOfficialLayout(template: WordTemplate): WordTemplate {
+  if (!isFinancialCommitmentTemplate(template)) {
+    return template;
+  }
+
+  const finVar = template.variables.find(
+    (v) =>
+      (v.filledBy === 'signer_2' && /(الإسم|الاسم)/.test(v.label)) ||
+      /سلمان\s*رده\s*المالكي/.test(v.defaultValue || '')
+  );
+  const ceoVar = template.variables.find(
+    (v) =>
+      (v.filledBy === 'signer_3' && /(الإسم|الاسم)/.test(v.label)) ||
+      /عبدالله\s*بن\s*علي/.test(v.defaultValue || '')
+  );
+
+  const footerNote = template.footerNote || '';
+  const origMatch = footerNote.match(/(?:الأصل|الاصل)\s*:\s*([^|·\n]+)/);
+  const ccMatch = footerNote.match(/(?:صورة|نسخة)\s*:\s*([^|·\n]+)/);
+
+  const normalizedVars: TemplateVariable[] = template.variables.map((v) => {
+    const owner = v.filledBy || 'creator';
+    const sectionId =
+      v.sectionId ||
+      (owner === 'creator'
+        ? 'entity_info'
+        : owner === 'signer_1'
+        ? 'dept_manager'
+        : owner === 'signer_2'
+        ? 'financial_manager'
+        : owner === 'signer_3'
+        ? 'ceo'
+        : undefined);
+    const fixedLabel = normalizeFinancialCommitmentText(v.label);
+    const fixedDefault =
+      v.key === 'نوع_الإلتزام' || /نوع.*(إلتزام|التزام)/.test(v.label)
+        ? normalizeFinancialCommitmentText(v.defaultValue)
+        : v.defaultValue;
+    return {
+      ...v,
+      label: fixedLabel,
+      defaultValue: fixedDefault,
+      ...(sectionId ? { sectionId } : {}),
+    };
+  });
+
+  const existingCfg = template.tabularConfig;
+  const tabularConfig: TabularTemplateConfig = {
+    formKind: 'financial_commitment',
+    originalCopyLabel:
+      existingCfg?.originalCopyLabel || origMatch?.[1]?.trim() || 'الإدارة المالية',
+    ccCopyLabel: existingCfg?.ccCopyLabel || ccMatch?.[1]?.trim() || 'صاحب الطلب',
+    defaultSignersMeta:
+      existingCfg?.defaultSignersMeta && existingCfg.defaultSignersMeta.length >= 3
+        ? existingCfg.defaultSignersMeta.map((m) => ({
+            ...m,
+            sectionTitle: normalizeFinancialCommitmentText(m.sectionTitle),
+            roleTitle: normalizeFinancialCommitmentText(m.roleTitle),
+          }))
+        : [
+            {
+              order: 1,
+              sectionTitle: 'مدير القسم',
+              defaultName: '',
+              roleTitle: 'مدير القسم',
+            },
+            {
+              order: 2,
+              sectionTitle: 'المدير المالي ( الأداء المالي )',
+              defaultName: finVar?.defaultValue?.trim() || 'سلمان رده المالكي',
+              roleTitle: 'المدير المالي (الأداء المالي)',
+            },
+            {
+              order: 3,
+              sectionTitle: 'الرئيس التنفيذي',
+              defaultName: ceoVar?.defaultValue?.trim() || 'د. عبدالله بن علي آل دربه',
+              roleTitle: 'الرئيس التنفيذي',
+            },
+          ],
+    defaultFieldPlacements: FINANCIAL_COMMITMENT_DEFAULT_PLACEMENTS,
+  };
+
+  const upgradedCompanyName =
+    template.companyName && template.companyName.includes('ترميم')
+      ? template.companyName
+      : 'ترميم للتنمية';
+
+  return {
+    ...template,
+    title: normalizeFinancialCommitmentText(template.title) || OFFICIAL_FINANCIAL_COMMITMENT_TITLE,
+    companyName: upgradedCompanyName,
+    layoutType: 'tabular',
+    defaultWorkflowId: template.defaultWorkflowId || 'wf-financial-commitment',
+    tabularConfig,
+    variables: normalizedVars,
+  };
+}
+
+export interface FinancialCommitmentSlotData {
+  signerName: string;
+  signatureImageUrl?: string;
+  signedDate?: string;
+}
+
+export interface FinancialCommitmentViewModel {
+  title: string;
+  refNumber: string;
+  department: string;
+  commitmentType: string;
+  amountDisplay: string;
+  entityName: string;
+  justifications: string;
+  inBudget: 'نعم' | 'لا' | '';
+  financeRecommendations: string;
+  ceoDecision: string;
+  ceoNotes: string;
+  deptManagerName: string;
+  financeManagerName: string;
+  ceoName: string;
+  origCopy: string;
+  ccCopy: string;
+  slots: Record<1 | 2 | 3, FinancialCommitmentSlotData>;
+}
+
+/**
+ * Single source of truth for extracting normalized Financial Commitment form data
+ * across live preview, Canvas/PDF generation, blank printable copies, and Vector Print HTML.
+ */
+export function extractFinancialCommitmentViewModel(params: {
+  page?: Pick<DocumentPage, 'templateSnapshot'> | null;
+  referenceNumber?: string;
+  templateVariables?: Record<string, string>;
+  signers?: Signer[];
+  fields?: SignatureField[];
+  blank?: boolean;
+}): FinancialCommitmentViewModel {
+  const {
+    page,
+    referenceNumber = '',
+    templateVariables = {},
+    signers = [],
+    fields = [],
+    blank = false,
+  } = params;
+  const snap = page?.templateSnapshot;
+  const cfg = snap?.tabularConfig;
+
+  const findVar = (primaryKey: string, fallbackPattern: RegExp): string => {
+    if (blank) return '';
+    const primaryClean = stripTemplatePlaceholder(templateVariables[primaryKey]);
+    if (primaryClean !== '') {
+      return primaryClean;
+    }
+    const matchedEntry = Object.entries(templateVariables).find(
+      ([k, v]) => fallbackPattern.test(k) && stripTemplatePlaceholder(v) !== ''
+    );
+    if (matchedEntry) return stripTemplatePlaceholder(matchedEntry[1]);
+    const defMatch = snap?.fieldDefinitions?.find(
+      (f) => f.key === primaryKey || fallbackPattern.test(f.key) || fallbackPattern.test(f.label)
+    );
+    return stripTemplatePlaceholder(defMatch?.defaultValue);
+  };
+
+  const deptValue = findVar('الإدارة', /^(الإدارة|الادارة)$/).trim();
+  const rawCommitmentType = findVar('نوع_الإلتزام', /نوع.*(إلتزام|التزام)/).trim();
+  const commitmentType = normalizeFinancialCommitmentText(rawCommitmentType) || 'مالي';
+
+  const rawAmount = findVar('المبلغ', /المبلغ/).trim();
+  const amountDisplay = rawAmount
+    ? rawAmount.includes('ريال') || rawAmount.includes('ر.س')
+      ? rawAmount
+      : `${rawAmount} ريال سعودي`
+    : '';
+
+  const entityName = findVar('اسم_الجهة', /اسم.*الجهة/).trim();
+  const justifications = findVar('المبررات', /المبررات/).trim();
+  const rawInBudget = findVar('مدرج_بالموازنة', /موازنة|الموزانة|البند/).trim();
+  const inBudget: 'نعم' | 'لا' | '' =
+    !blank && (rawInBudget === 'نعم' || rawInBudget === 'لا') ? rawInBudget : '';
+  const financeRecommendations = findVar('توصيات_المدير_المالي', /^توصيات/).trim();
+  const ceoDecision = findVar('قرار_الرئيس_التنفيذي', /القرار|قرار_الرئيس/).trim();
+  const ceoNotes = findVar('ملاحظات_الرئيس_التنفيذي', /ملاحظات_الرئيس|توجيه/).trim();
+
+  const defaultDeptName = cfg?.defaultSignersMeta.find((m) => m.order === 1)?.defaultName || '';
+  const defaultFinanceName =
+    cfg?.defaultSignersMeta.find((m) => m.order === 2)?.defaultName || 'سلمان رده المالكي';
+  const defaultCeoName =
+    cfg?.defaultSignersMeta.find((m) => m.order === 3)?.defaultName || 'د. عبدالله بن علي آل دربه';
+
+  const deptManagerName = blank
+    ? ''
+    : resolveTabularSignerName(signers, 1, defaultDeptName === 'مدير القسم المختص' ? '' : defaultDeptName);
+  const financeManagerName = blank
+    ? defaultFinanceName
+    : resolveTabularSignerName(signers, 2, defaultFinanceName);
+  const ceoName = blank ? defaultCeoName : resolveTabularSignerName(signers, 3, defaultCeoName);
+
+  const origCopy = (cfg?.originalCopyLabel || 'الإدارة المالية').replace(/^الأصل\s*:?\s*/, '');
+  const ccCopy = (cfg?.ccCopyLabel || 'صاحب الطلب').replace(/^صورة\s*:?\s*/, '');
+
+  const resolveSlot = (order: 1 | 2 | 3, fallbackName: string): FinancialCommitmentSlotData => {
+    if (blank) {
+      return { signerName: fallbackName };
+    }
+    const signer = signers.find((s) => s.role === 'signer' && s.order === order);
+    if (!signer) {
+      return { signerName: fallbackName };
+    }
+    const sigField = fields.find(
+      (f) => f.signerId === signer.id && f.type === 'signature' && f.value?.startsWith('data:image/')
+    );
+    const dateField = fields.find(
+      (f) => f.signerId === signer.id && f.type === 'date' && Boolean(f.value?.trim())
+    );
+    const signedDate =
+      dateField?.value?.trim() ||
+      (signer.status === 'signed' && signer.signedAt ? formatGregorianDate(signer.signedAt) : undefined);
+
+    return {
+      signerName: signer.name || fallbackName,
+      signatureImageUrl: sigField?.value,
+      signedDate,
+    };
+  };
+
+  return {
+    title: normalizeFinancialCommitmentText(snap?.title) || OFFICIAL_FINANCIAL_COMMITMENT_TITLE,
+    refNumber: blank ? '' : referenceNumber.trim(),
+    department: deptValue,
+    commitmentType,
+    amountDisplay,
+    entityName,
+    justifications,
+    inBudget,
+    financeRecommendations,
+    ceoDecision,
+    ceoNotes,
+    deptManagerName,
+    financeManagerName,
+    ceoName,
+    origCopy,
+    ccCopy,
+    slots: {
+      1: resolveSlot(1, deptManagerName),
+      2: resolveSlot(2, financeManagerName),
+      3: resolveSlot(3, ceoName),
+    },
+  };
+}
+
+/**
+ * Escapes untrusted strings safely for isolated print HTML generation.
+ */
+export function escapeHtml(input: string): string {
+  return input
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function isSafeImageSrc(src?: string): boolean {
+  if (!src) return false;
+  return (
+    src.startsWith('data:image/') ||
+    src.startsWith('/') ||
+    src.startsWith('https://') ||
+    src.startsWith('http://')
+  );
+}
+
+/**
+ * Builds a complete, self-contained A4 RTL HTML document for direct vector printing /
+ * crisp text-searchable PDF export matching the exact official white Excel layout.
+ */
+export function buildFinancialCommitmentPrintHtml(
+  vm: FinancialCommitmentViewModel,
+  options?: { logoSrc?: string }
+): string {
+  const logoSrc = isSafeImageSrc(options?.logoSrc)
+    ? options!.logoSrc!
+    : OFFICIAL_TARMEEM_LOGO_URL;
+
+  const renderSigImg = (slot: FinancialCommitmentSlotData, alt: string) =>
+    slot.signatureImageUrl && isSafeImageSrc(slot.signatureImageUrl)
+      ? `<img class="sig-img" src="${escapeHtml(slot.signatureImageUrl)}" alt="${escapeHtml(alt)}" />`
+      : '';
+
+  const refBlock = vm.refNumber
+    ? `<div class="ref-box"><span class="ref-lbl">رقم الطلب:</span> <span class="ref-val">${escapeHtml(vm.refNumber)}</span></div>`
+    : '<div></div>';
+
+  const yesMark = vm.inBudget === 'نعم' ? '✓' : '';
+  const noMark = vm.inBudget === 'لا' ? '✓' : '';
+
+  const recsHtml = vm.financeRecommendations
+    ? `<div class="sub-note">${escapeHtml(vm.financeRecommendations)}</div>`
+    : '';
+
+  const decisionParts: string[] = [];
+  if (vm.ceoDecision) {
+    decisionParts.push(`<div class="dec-main">${escapeHtml(vm.ceoDecision)}</div>`);
+  }
+  if (vm.ceoNotes) {
+    decisionParts.push(`<div class="dec-note">${escapeHtml(vm.ceoNotes)}</div>`);
+  }
+
+  return `<!doctype html>
+<html dir="rtl" lang="ar">
+<head>
+<meta charset="utf-8" />
+<title>${escapeHtml(vm.title)}${vm.refNumber ? ` - ${escapeHtml(vm.refNumber)}` : ''}</title>
+<style>
+  @page { size: A4 portrait; margin: 0; }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: #ffffff;
+    color: #000000;
+    font-family: "IBM Plex Sans Arabic", "Tajawal", "Segoe UI", Tahoma, Arial, sans-serif;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  .sheet {
+    width: 210mm;
+    min-height: 297mm;
+    margin: 0 auto;
+    padding: 6mm 14.3mm 12mm;
+    background: #ffffff;
+    direction: rtl;
+  }
+  .head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    height: 30mm;
+    margin-bottom: 2.5mm;
+  }
+  .logo {
+    display: block;
+    max-height: 27mm;
+    max-width: 44mm;
+    width: auto;
+    height: auto;
+    object-fit: contain;
+  }
+  .ref-box {
+    font-size: 11pt;
+    color: #000000;
+    text-align: left;
+    direction: rtl;
+    white-space: nowrap;
+  }
+  .ref-lbl { font-weight: 700; }
+  .ref-val {
+    font-family: "IBM Plex Mono", ui-monospace, monospace;
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+    direction: ltr;
+    unicode-bidi: isolate;
+  }
+  table.official {
+    width: 100%;
+    border-collapse: collapse;
+    table-layout: fixed;
+    border: 2px solid #000000;
+    background: #ffffff;
+  }
+  table.official col.c-lbl { width: 22.3%; }
+  table.official col.c-sig { width: 25.8%; }
+  table.official col.c-dlbl { width: 19.2%; }
+  table.official col.c-date { width: 32.7%; }
+  table.official th, table.official td {
+    border: 1px solid #000000;
+    background: #ffffff;
+    color: #000000;
+    text-align: center;
+    vertical-align: middle;
+    padding: 1.5mm 3mm;
+    font-size: 11pt;
+    font-weight: 500;
+    overflow-wrap: anywhere;
+  }
+  tr.title-row td {
+    background: #BDD6EE !important;
+    font-size: 14pt;
+    font-weight: 700;
+    height: 9.8mm;
+    border-bottom: 2px solid #000000;
+  }
+  tr.band-row td {
+    background: #BDD6EE !important;
+    font-size: 12pt;
+    font-weight: 700;
+    height: 8.8mm;
+    border-top: 2px solid #000000;
+    border-bottom: 2px solid #000000;
+  }
+  tr.r-sm th, tr.r-sm td { height: 9.4mm; }
+  tr.r-just th, tr.r-just td { height: 15.5mm; }
+  tr.r-reco th, tr.r-reco td { height: 19mm; }
+  tr.r-dec th, tr.r-dec td { height: 23.2mm; }
+  tr.r-sig th, tr.r-sig td { height: 13.4mm; }
+  tr.r-sig-end th, tr.r-sig-end td { border-bottom: 2px solid #000000; }
+  .val-multi {
+    white-space: pre-wrap;
+    line-height: 1.45;
+    font-size: 10.5pt;
+  }
+  .reco-row {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5mm;
+    flex-wrap: wrap;
+  }
+  .choice {
+    display: inline-flex;
+    align-items: center;
+    gap: 2mm;
+  }
+  .chk {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 6.8mm;
+    height: 5.8mm;
+    border: 1.5px solid #42719B;
+    background: #ffffff;
+    font-weight: 700;
+    font-size: 11.5pt;
+    line-height: 1;
+  }
+  .sub-note {
+    margin-top: 1.5mm;
+    font-size: 9.5pt;
+    white-space: pre-wrap;
+    line-height: 1.35;
+  }
+  .dec-main { font-size: 11.5pt; font-weight: 700; }
+  .dec-note { margin-top: 1.2mm; font-size: 10pt; white-space: pre-wrap; line-height: 1.4; }
+  .sig-cell { padding: 0.8mm 1.5mm !important; }
+  .sig-img {
+    display: block;
+    margin: 0 auto;
+    max-width: 100%;
+    max-height: 11.5mm;
+    width: auto;
+    height: auto;
+    object-fit: contain;
+  }
+  .date-val {
+    font-family: "IBM Plex Mono", ui-monospace, monospace;
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+    font-size: 10pt;
+    direction: ltr;
+  }
+  .copies {
+    margin-top: 3.5mm;
+    padding-right: 1.5mm;
+    font-size: 10.5pt;
+    line-height: 1.85;
+  }
+  .copy-row { display: flex; align-items: center; gap: 6mm; }
+  .copy-lbl { font-weight: 700; min-width: 14mm; }
+</style>
+</head>
+<body>
+  <div class="sheet">
+    <div class="head">
+      <img class="logo" src="${escapeHtml(logoSrc)}" alt="ترميم للتنمية" />
+      ${refBlock}
+    </div>
+
+    <table class="official">
+      <colgroup>
+        <col class="c-lbl" />
+        <col class="c-sig" />
+        <col class="c-dlbl" />
+        <col class="c-date" />
+      </colgroup>
+      <tbody>
+        <tr class="title-row"><td colspan="4">${escapeHtml(vm.title)}</td></tr>
+        <tr class="band-row"><td colspan="4">بيانات الجهة</td></tr>
+        <tr class="r-sm"><th scope="row">الإدارة</th><td colspan="3">${escapeHtml(vm.department)}</td></tr>
+        <tr class="r-sm"><th scope="row">نوع الالتزام</th><td colspan="3">${escapeHtml(vm.commitmentType)}</td></tr>
+        <tr class="r-sm"><th scope="row">المبلغ</th><td colspan="3">${escapeHtml(vm.amountDisplay)}</td></tr>
+        <tr class="r-sm"><th scope="row">اسم الجهة</th><td colspan="3">${escapeHtml(vm.entityName)}</td></tr>
+        <tr class="r-just"><th scope="row">المبررات</th><td colspan="3" class="val-multi">${escapeHtml(vm.justifications)}</td></tr>
+        <tr class="r-sm"><th scope="row">مدير القسم</th><td colspan="3">${escapeHtml(vm.deptManagerName)}</td></tr>
+        <tr class="r-sig r-sig-end">
+          <th scope="row">التوقيع</th>
+          <td class="sig-cell">${renderSigImg(vm.slots[1], 'توقيع مدير القسم')}</td>
+          <th>التاريخ</th>
+          <td class="date-val">${escapeHtml(vm.slots[1].signedDate || '')}</td>
+        </tr>
+
+        <tr class="band-row"><td colspan="4">المدير المالي ( الأداء المالي )</td></tr>
+        <tr class="r-reco">
+          <th scope="row">توصيات</th>
+          <td colspan="3">
+            <div class="reco-row">
+              <span>هل البند مدرج بالموازنة التقديرية</span>
+              <span class="choice"><span>نعم</span><span class="chk">${yesMark}</span></span>
+              <span class="choice"><span>لا</span><span class="chk">${noMark}</span></span>
+            </div>
+            ${recsHtml}
+          </td>
+        </tr>
+        <tr class="r-sm"><th scope="row">الاسم</th><td colspan="3">${escapeHtml(vm.financeManagerName)}</td></tr>
+        <tr class="r-sig r-sig-end">
+          <th scope="row">التوقيع</th>
+          <td class="sig-cell">${renderSigImg(vm.slots[2], 'توقيع المدير المالي')}</td>
+          <th>التاريخ</th>
+          <td class="date-val">${escapeHtml(vm.slots[2].signedDate || '')}</td>
+        </tr>
+
+        <tr class="band-row"><td colspan="4">الرئيس التنفيذي</td></tr>
+        <tr class="r-dec">
+          <th scope="row">القرار</th>
+          <td colspan="3">${decisionParts.join('')}</td>
+        </tr>
+        <tr class="r-sm"><th scope="row">الاسم</th><td colspan="3">${escapeHtml(vm.ceoName)}</td></tr>
+        <tr class="r-sig">
+          <th scope="row">التوقيع</th>
+          <td class="sig-cell">${renderSigImg(vm.slots[3], 'توقيع الرئيس التنفيذي')}</td>
+          <th>التاريخ</th>
+          <td class="date-val">${escapeHtml(vm.slots[3].signedDate || '')}</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="copies">
+      <div class="copy-row"><span class="copy-lbl">الأصل :</span><span>${escapeHtml(vm.origCopy)}</span></div>
+      <div class="copy-row"><span class="copy-lbl">صورة :</span><span>${escapeHtml(vm.ccCopy)}</span></div>
+    </div>
+  </div>
+</body>
+</html>`;
+}
+
+/**
+ * Transparently remaps legacy pre-redesign default coordinates AND generic bottom signature boxes
+ * (e.g. DOC-2026-6810's x=62/14, y=74 boxes) on Financial Commitment envelopes into the exact
+ * official 4-column company form cells while preserving intentional manual admin placements.
  */
 export function resolveFinancialCommitmentFieldRect(
-  field: Pick<SignatureField, 'x' | 'y' | 'width' | 'height' | 'type'>,
-  isFinancialCommitment: boolean
+  field: Pick<SignatureField, 'x' | 'y' | 'width' | 'height' | 'type'> & { signerId?: string },
+  isFinancialCommitment: boolean,
+  signers?: Signer[]
 ): { x: number; y: number; width: number; height: number } {
   if (!isFinancialCommitment) {
     return { x: field.x, y: field.y, width: field.width, height: field.height };
   }
+
+  // 1. Check previous tabular-v1 presets
   const matchedLegacy = LEGACY_FIN_COMMITMENT_PRESETS.find(
     (p) =>
       p.type === field.type &&
       Math.abs(field.x - p.oldX) < 0.6 &&
       Math.abs(field.y - p.oldY) < 0.6
   );
-  if (!matchedLegacy) {
-    return { x: field.x, y: field.y, width: field.width, height: field.height };
+  if (matchedLegacy) {
+    const target = FINANCIAL_COMMITMENT_DEFAULT_PLACEMENTS.find(
+      (p) => p.signerOrder === matchedLegacy.signerOrder && p.type === matchedLegacy.type
+    );
+    if (target) {
+      return { x: target.x, y: target.y, width: target.width, height: target.height };
+    }
   }
-  const target = FINANCIAL_COMMITMENT_DEFAULT_PLACEMENTS.find(
-    (p) => p.signerOrder === matchedLegacy.signerOrder && p.type === matchedLegacy.type
+
+  // 2. Check generic non-tabular bottom signature/date defaults (App.tsx & buildWorkflowSignersAndFields)
+  if (signers && field.signerId) {
+    const signer = signers.find((s) => s.id === field.signerId && s.role === 'signer');
+    if (signer && signer.order >= 1 && signer.order <= 3) {
+      const isGenericBottomSignature =
+        field.type === 'signature' &&
+        field.y >= 68 &&
+        field.y <= 84 &&
+        field.width >= 20 &&
+        field.width <= 26 &&
+        field.height >= 7.5 &&
+        field.height <= 10.5;
+
+      const isGenericBottomDate =
+        field.type === 'date' &&
+        field.y >= 78 &&
+        field.y <= 95 &&
+        field.width >= 10 &&
+        field.width <= 18 &&
+        field.height >= 4.2 &&
+        field.height <= 5.5;
+
+      if (isGenericBottomSignature || isGenericBottomDate) {
+        const target = FINANCIAL_COMMITMENT_DEFAULT_PLACEMENTS.find(
+          (p) => p.signerOrder === signer.order && p.type === field.type
+        );
+        if (target) {
+          return { x: target.x, y: target.y, width: target.width, height: target.height };
+        }
+      }
+    }
+  }
+
+  return { x: field.x, y: field.y, width: field.width, height: field.height };
+}
+
+/**
+ * Checks whether a field's coordinates match any official, legacy, or generic auto-placed slot
+ * (so reordering signers smoothly moves auto-placed fields to their new sequential row while
+ * keeping intentional custom admin offsets untouched).
+ */
+function isAutoPlacedFinancialField(field: SignatureField): boolean {
+  const matchesOfficial = FINANCIAL_COMMITMENT_DEFAULT_PLACEMENTS.some(
+    (p) =>
+      p.type === field.type &&
+      Math.abs(field.x - p.x) < 1.0 &&
+      Math.abs(field.y - p.y) < 1.0
   );
-  if (!target) {
-    return { x: field.x, y: field.y, width: field.width, height: field.height };
+  if (matchesOfficial) return true;
+
+  const matchesLegacy = LEGACY_FIN_COMMITMENT_PRESETS.some(
+    (p) =>
+      p.type === field.type &&
+      Math.abs(field.x - p.oldX) < 1.0 &&
+      Math.abs(field.y - p.oldY) < 1.0
+  );
+  if (matchesLegacy) return true;
+
+  if (
+    field.type === 'signature' &&
+    field.y >= 68 &&
+    field.y <= 84 &&
+    field.width >= 20 &&
+    field.width <= 26 &&
+    field.height >= 7.5 &&
+    field.height <= 10.5
+  ) {
+    return true;
   }
-  return { x: target.x, y: target.y, width: target.width, height: target.height };
+
+  if (
+    field.type === 'date' &&
+    field.y >= 78 &&
+    field.y <= 95 &&
+    field.width >= 10 &&
+    field.width <= 18 &&
+    field.height >= 4.2 &&
+    field.height <= 5.5
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Synchronizes signature & date fields sequentially inside the official Tarmeem table rows
+ * (#1 -> Row 1, #2 -> Row 2, #3 -> Row 3) whenever signers are added, reordered, or deleted.
+ */
+export function syncFinancialCommitmentFieldsForSigners(
+  signers: Signer[],
+  existingFields: SignatureField[],
+  idPrefix = `fld-tab-${Date.now()}`
+): SignatureField[] {
+  const activeSigners = signers
+    .filter((s) => s.role === 'signer')
+    .sort((a, b) => a.order - b.order);
+  const validSignerIds = new Set(activeSigners.map((s) => s.id));
+
+  // Keep fields belonging to remaining signers and realign auto-placed slots to their current order
+  const updatedExisting: SignatureField[] = existingFields
+    .filter((f) => validSignerIds.has(f.signerId))
+    .map((f) => {
+      const signer = activeSigners.find((s) => s.id === f.signerId);
+      if (!signer || signer.order < 1 || signer.order > 3) return f;
+      if ((f.type === 'signature' || f.type === 'date') && isAutoPlacedFinancialField(f)) {
+        const target = FINANCIAL_COMMITMENT_DEFAULT_PLACEMENTS.find(
+          (p) => p.signerOrder === signer.order && p.type === f.type
+        );
+        if (target) {
+          return clampFieldGeometry({
+            ...f,
+            page: 1,
+            x: target.x,
+            y: target.y,
+            width: target.width,
+            height: target.height,
+            label: f.type === 'signature' ? `توقيع ${signer.name}` : target.label,
+            ...(f.type === 'signature' && f.captionSettings === undefined
+              ? {
+                  captionSettings: {
+                    enabled: false,
+                    showName: false,
+                    showRoleTitle: false,
+                    showDate: false,
+                    showTime: false,
+                  },
+                }
+              : {}),
+          });
+        }
+      }
+      return f;
+    });
+
+  // Ensure every signer in slots #1..#3 has both their official signature and date field
+  const result = [...updatedExisting];
+  let seqIdx = 0;
+  for (const signer of activeSigners) {
+    if (signer.order < 1 || signer.order > 3) continue;
+    const placementsForOrder = FINANCIAL_COMMITMENT_DEFAULT_PLACEMENTS.filter(
+      (p) => p.signerOrder === signer.order
+    );
+    for (const p of placementsForOrder) {
+      const alreadyExists = result.some(
+        (f) => f.signerId === signer.id && f.type === p.type
+      );
+      if (!alreadyExists) {
+        result.push(
+          clampFieldGeometry({
+            id: `${idPrefix}-${signer.order}-${p.type}-${seqIdx++}`,
+            signerId: signer.id,
+            type: p.type,
+            page: 1,
+            x: p.x,
+            y: p.y,
+            width: p.width,
+            height: p.height,
+            label: p.type === 'signature' ? `توقيع ${signer.name}` : p.label,
+            required: true,
+            ...(p.type === 'signature'
+              ? {
+                  captionSettings: {
+                    enabled: false,
+                    showName: false,
+                    showRoleTitle: false,
+                    showDate: false,
+                    showTime: false,
+                  },
+                }
+              : {}),
+          })
+        );
+      }
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Validates that all mandatory core fields owned by the request creator (`filledBy === 'creator'` or `'any'`)
+ * are filled before allowing dispatch («إرسال للتوقيع»). Optional (`required === false`) and locked fields pass cleanly.
+ */
+export function validateCreatorRequiredFieldsBeforeDispatch(
+  variables: TemplateVariable[] | undefined,
+  values: Record<string, string> | undefined
+): { valid: boolean; missingFields: TemplateVariable[] } {
+  const creatorFields = getTemplateFieldsForRole(variables, 'creator');
+  const requiredFields = creatorFields.filter((v) => !v.locked && v.required !== false);
+  const missingFields = requiredFields.filter((v) => {
+    const raw = values?.[v.key] ?? v.defaultValue ?? '';
+    return stripTemplatePlaceholder(raw).length === 0;
+  });
+  return {
+    valid: missingFields.length === 0,
+    missingFields,
+  };
 }
 
 /**
@@ -794,9 +1673,10 @@ export function buildTabularDefaultFields(
  * Renders a WordTemplate + variable values into an A4 DocumentPage snapshot.
  */
 export function buildTemplatePage(
-  template: WordTemplate,
+  rawTemplate: WordTemplate,
   values: Record<string, string>
 ) {
+  const template = normalizeTemplateToOfficialLayout(rawTemplate);
   const mergedValues: Record<string, string> = {};
   for (const v of template.variables) {
     const owner = v.filledBy || 'creator';
